@@ -115,6 +115,33 @@ jobs:
           ./bsdulator ./freebsd-root/libexec/ld-elf.so.1 ./freebsd-root/bin/echo "Dynamic binary test"
           ./bsdulator ./freebsd-root/libexec/ld-elf.so.1 ./freebsd-root/bin/ls -la / | head -10
 
+  isolation:
+    name: Isolation suite
+    runs-on: ubuntu-latest
+    needs: build
+    timeout-minutes: 30
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential iproute2 iptables curl xz-utils socat
+
+      - name: Build and install
+        run: |
+          make
+          sudo make install
+
+      - name: Pull the FreeBSD 15 image
+        run: sudo lochs pull freebsd:15
+        timeout-minutes: 10
+
+      - name: Run the isolation suite (docs/threat-model.md)
+        run: sudo bash tests/isolation_suite.sh
+
   lint:
     name: Code Quality
     runs-on: ubuntu-latest

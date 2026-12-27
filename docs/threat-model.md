@@ -185,6 +185,35 @@ and copies.
   be root in the `lochs` distro. Lochs' boundary there is the Windows
   account.
 
+## How it is tested
+
+- **The isolation suite,** `tests/isolation_suite.sh`, runs as root on a
+  Lochs host and in CI. It starts a throwaway container and checks each
+  boundary above with plain operations that must be refused or must find
+  nothing. Nothing in it tries to break out.
+  - **Inside the container** (`tests/freebsd/isolation_check.c`):
+    - the root is the top of the filesystem;
+    - a host file is unreachable, directly or through `/proc/1/root`;
+    - mounting, `mknod` and module loading are refused;
+    - a host process cannot be signalled or traced;
+    - `/proc/sys` is read-only;
+    - `/dev` holds only the expected entries;
+    - the dashboard is unreachable;
+    - the hostname is the container's own.
+  - **From the host, for every container process:** a uid in the
+    container's range, its own namespaces, at most Docker's capabilities
+    (`CAP_SYS_PTRACE` alone for the tracer), no_new_privs, seccomp and
+    the container's cgroup.
+  - **From the host, for Lochs itself:**
+    - the root mounted `nodev,nosuid`;
+    - root-only storage and token;
+    - the host's canary file, process and hostname untouched;
+    - Lochs not following a container's symlink to a host file.
+- **Tracer fuzzing,** `tests/fuzz_tracer.sh`, sends hostile syscall
+  arguments under AddressSanitizer and UBSan.
+- **Unit tests** cover the seccomp filter (`make test-seccomp`), the
+  signal and ABI translation, and the no-shell exec helpers.
+
 ## Fallbacks that weaken isolation
 
 Lochs prints a warning in each case:
