@@ -72,31 +72,64 @@ static void caps_restore(int for_exec) {
     if (syscall(SYS_capset, &h, d) < 0) { /* best effort */ }
 }
 
+/* Effective capabilities: what is permitted (on), or only reading and
+ * searching any file, CAP_DAC_READ_SEARCH (off) */
+static void caps_effective(int on) {
+    struct __user_cap_header_struct h = { _LINUX_CAPABILITY_VERSION_3, 0 };
+    struct __user_cap_data_struct d[2];
+    if (syscall(SYS_capget, &h, d) < 0) return;
+    for (int i = 0; i < 2; i++) d[i].effective = on ? d[i].permitted : 0;
+    if (!on) d[0].effective = d[0].permitted & (1u << 2);
+    if (syscall(SYS_capset, &h, d) < 0) { /* best effort */ }
+}
+
+/*
+ * Container root on container files has no host privilege to write: the
+ * filesystem ids are container root's and the only effective capability
+ * left is reading and searching (to reach the container through lochs'
+ * root-only storage), so a path the container made (a symlink to a host
+ * file) gives no more write access than an unprivileged user has. Paths
+ * inside the container are also opened with lochs_open_in_root and
+ * friends (lochs_ns.h).
+ */
 void lochs_croot_enter(void) {
     if (!croot_id) return;
     setfsgid(croot_id);
     setfsuid(croot_id);
-    caps_restore(0);   /* setfsuid dropped the file capabilities */
+    caps_effective(0);
 }
 
 void lochs_croot_leave(void) {
     if (!croot_id) return;
     setfsuid(0);
     setfsgid(0);
+    caps_effective(1);
 }
 
-/* In a child before exec: become container root, keeping every capability
- * across the exec as ambient capabilities */
+/* For mounting the container's overlay over lochs' own paths only: the
+ * capabilities stay (the mount needs them) */
+void lochs_croot_enter_mounter(void) {
+    if (!croot_id) return;
+    setfsgid(croot_id);
+    setfsuid(croot_id);
+    caps_restore(0);   /* setfsuid dropped the file capabilities */
+}
+
+/* In a child before exec: become container root, an unprivileged user on
+ * the host. One capability stays (ambient, across the exec): reading any
+ * file, so a COPY or "lochs cp" source the operator named (in /root, say)
+ * can be read; writing needs container root's own rights. */
 static void become_croot(void) {
     if (!croot_id) return;
     if (prctl(PR_SET_KEEPCAPS, 1, 0, 0, 0) < 0) _exit(126);
     if (setgroups(0, NULL) < 0 || setresgid(croot_id, croot_id, croot_id) < 0 ||
         setresuid(croot_id, croot_id, croot_id) < 0) _exit(126);
-    caps_restore(1);
-    for (int c = 0; c <= 63; c++) {
-        if (prctl(PR_CAP_AMBIENT, PR_CAP_AMBIENT_RAISE, c, 0, 0) < 0 && errno == EINVAL && c > 40)
-            break;
-    }
+    struct __user_cap_header_struct h = { _LINUX_CAPABILITY_VERSION_3, 0 };
+    struct __user_cap_data_struct d[2];
+    memset(d, 0, sizeof(d));
+    d[0].permitted = d[0].effective = d[0].inheritable = 1u << 2;   /* CAP_DAC_READ_SEARCH */
+    if (syscall(SYS_capset, &h, d) < 0) _exit(126);
+    if (prctl(PR_CAP_AMBIENT, PR_CAP_AMBIENT_RAISE, 2, 0, 0) < 0) _exit(126);
 }
 
 int lochs_run(const char *const argv[], int flags) {

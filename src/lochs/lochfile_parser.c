@@ -429,13 +429,14 @@ static void box_down(build_box_t *b) {
     if (b->holder) lochs_ns_stop(b->name);
     lochs_cgroup_destroy(b->name);
     if (b->netns[0]) lochs_ns_net_down(b->name);
+    /* Paths in the build root (the image's files): resolved inside it */
     for (int i = 0; box_devices[i]; i++) {
-        char p[700];
-        snprintf(p, sizeof(p), "%s/dev/%s", b->root, box_devices[i]);
-        if (b->dev_bound[i]) umount2(p, MNT_DETACH);
+        char rel[64];
+        snprintf(rel, sizeof(rel), "/dev/%s", box_devices[i]);
+        if (b->dev_bound[i]) lochs_umount_in_root(b->root, rel);
         if (b->dev_made[i]) {
             lochs_croot_enter();
-            unlink(p);
+            lochs_unlink_in_root(b->root, rel, 0);
             lochs_croot_leave();
         }
     }
@@ -478,27 +479,23 @@ static int box_up(build_box_t *b, const char *image_id, const char *build_dir, i
     lochs_ns_set_base(b->name, b->ids);
     lochs_croot_set(b->ids);
 
-    /* Minimal /dev: the host's null, zero, random and urandom */
+    /* Minimal /dev: the host's null, zero, random and urandom. The build
+     * root holds the image's files: every path in it is resolved inside
+     * it, and devices go onto the very file opened (lochs_ns.h) */
     {
-        char p[700];
-        snprintf(p, sizeof(p), "%s/dev", b->root);
         lochs_croot_enter();
-        mkdir(p, 0755);
+        lochs_mkdir_in_root(b->root, "/dev", 0755);
+        lochs_owner_writable_in_root(b->root, "/dev");
         lochs_croot_leave();
         for (int i = 0; box_devices[i]; i++) {
             char host[64];
-            snprintf(p, sizeof(p), "%s/dev/%s", b->root, box_devices[i]);
             snprintf(host, sizeof(host), "/dev/%s", box_devices[i]);
-            if (access(p, F_OK) != 0) {
-                lochs_croot_enter();
-                int fd = open(p, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0666);
-                lochs_croot_leave();
-                if (fd >= 0) {
-                    close(fd);
-                    b->dev_made[i] = 1;
-                }
-            }
-            if (mount(host, p, NULL, MS_BIND, NULL) == 0) b->dev_bound[i] = 1;
+            int fd = lochs_open_in_root(b->root, host, O_PATH | O_NOFOLLOW, 0);
+            if (fd >= 0) close(fd);
+            else b->dev_made[i] = errno == ENOENT;
+            if (lochs_bind_file_in_root(host, b->root, host) == 0) b->dev_bound[i] = 1;
+            else fprintf(stderr, "Warning: no /dev/%s in the build: %s\n", box_devices[i],
+                         strerror(errno));
         }
     }
 

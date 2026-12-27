@@ -16,10 +16,11 @@
 #define LOCHS_RUN_QUIET   0x1   /* send stdout and stderr to /dev/null */
 #define LOCHS_RUN_NOWAIT  0x2   /* do not wait; return the child's PID */
 #define LOCHS_RUN_AS_CROOT 0x8  /* run as the container's root (the uid set
-                                   with lochs_croot_set()), with every
-                                   capability: what it creates in the
-                                   container belongs to container root. Not
-                                   for mount(8), which refuses non-root. */
+                                   with lochs_croot_set()): an unprivileged
+                                   user on the host that may read any file
+                                   (CAP_DAC_READ_SEARCH) but writes only
+                                   with its own rights. What it creates in
+                                   the container belongs to container root. */
 #define LOCHS_RUN_DETACH  0x4   /* child calls setsid(): it outlives this
                                    process's session (needed under WSL, which
                                    kills a session's processes when the
@@ -38,10 +39,13 @@ int lochs_run(const char *const argv[], int flags);
  */
 void lochs_croot_set(unsigned int host_id);
 
-/* Until lochs_croot_leave(), files this process creates belong to
- * container root (filesystem uid/gid switch; capabilities kept). */
+/* Until lochs_croot_leave(), this process acts on files as container
+ * root: its filesystem uid/gid, and no effective capabilities, so it has
+ * no host privilege (see lochs_exec.c). */
 void lochs_croot_enter(void);
 void lochs_croot_leave(void);
+/* The same, keeping capabilities: only to mount over lochs' own paths */
+void lochs_croot_enter_mounter(void);
 
 /*
  * Like lochs_run(), but the child first writes its PID to cgroup_procs

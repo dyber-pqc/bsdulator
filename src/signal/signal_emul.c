@@ -729,7 +729,7 @@ int sig_on_signal(pid_t pid, int lsig) {
     if (lsig == SIGKILL || lsig == SIGSTOP) return lsig;
 
     int fsig = sig_linux_to_fbsd(lsig);
-    if (!fsig) return lsig;
+    if (fsig <= 0 || fsig > FBSD_NSIG) return lsig;
 
     siginfo_t lsi;
     int have = ptrace(PTRACE_GETSIGINFO, pid, NULL, &lsi) == 0;

@@ -497,6 +497,7 @@ void lochs_storage_lockdown(void) {
 #define L_OPEN_TREE_CLONE 1
 #define L_OPEN_TREE_CLOEXEC O_CLOEXEC
 #define L_MOVE_MOUNT_F_EMPTY_PATH 0x00000004
+#define L_MOVE_MOUNT_T_EMPTY_PATH 0x00000040
 #define L_MOUNT_ATTR_IDMAP 0x00100000
 #ifndef AT_EMPTY_PATH
 #define AT_EMPTY_PATH 0x1000
@@ -549,13 +550,19 @@ static int userns_for(uid_t base) {
     return userns_map(0, 0, base, LOCHS_ID_COUNT);
 }
 
-/* Attach an idmapped copy of src at dst, with MOUNT_ATTR_* attrs too */
-static int idmap_mount_attr(const char *src, const char *dst, int ufd, unsigned long long attrs) {
+/* Attach an idmapped copy of src, with MOUNT_ATTR_* attrs too, at dst
+ * (a lochs path, made if missing) or, with dfd >= 0, onto that opened
+ * directory itself */
+static int idmap_mount_at(const char *src, int dfd, const char *dst, int ufd,
+                          unsigned long long attrs) {
     int t = (int)syscall(SYS_open_tree, AT_FDCWD, src, L_OPEN_TREE_CLONE | L_OPEN_TREE_CLOEXEC);
     if (t < 0) return -1;
     struct l_mount_attr a = { L_MOUNT_ATTR_IDMAP | attrs, 0, 0, (unsigned long long)ufd };
     int r = (int)syscall(SYS_mount_setattr, t, "", AT_EMPTY_PATH, &a, sizeof(a));
-    if (r == 0) {
+    if (r == 0 && dfd >= 0) {
+        r = (int)syscall(SYS_move_mount, t, "", dfd, "",
+                         L_MOVE_MOUNT_F_EMPTY_PATH | L_MOVE_MOUNT_T_EMPTY_PATH);
+    } else if (r == 0) {
         mkdir(dst, 0700);
         r = (int)syscall(SYS_move_mount, t, "", AT_FDCWD, dst, L_MOVE_MOUNT_F_EMPTY_PATH);
     }
@@ -563,6 +570,10 @@ static int idmap_mount_attr(const char *src, const char *dst, int ufd, unsigned 
     close(t);
     errno = e;
     return r;
+}
+
+static int idmap_mount_attr(const char *src, const char *dst, int ufd, unsigned long long attrs) {
+    return idmap_mount_at(src, -1, dst, ufd, attrs);
 }
 
 static int idmap_mount(const char *src, const char *dst, int ufd) {
@@ -668,7 +679,7 @@ int lochs_idmap_mount_overlay(const char *name, uid_t base, const char *image,
     fflush(stderr);
     pid_t c = fork();
     if (c == 0) {
-        lochs_croot_enter();
+        lochs_croot_enter_mounter();
         _exit(mount("overlay", merged, "overlay", 0, opts) == 0 ? 0 : errno);
     }
     int st = 0;
@@ -795,4 +806,256 @@ void lochs_ns_net_down(const char *name) {
     { const char *a[] = { "ip", "netns", "delete", ns, NULL }; run(a); }
     net_file(name, path, sizeof(path));
     unlink(path);
+}
+
+/* ---------------------------------------------------------------------
+ * Paths inside a container's filesystem
+ *
+ * lochs works on container files from the host (as host root, or as
+ * container root, see lochs_exec.c). A path inside a container must be
+ * resolved the way the container sees it: its symlinks point inside the
+ * container, never at host files. These helpers open such paths with
+ * openat2(RESOLVE_IN_ROOT), which keeps every symlink (absolute or with
+ * "..") inside the root, and act on what was opened: mounts go onto that
+ * very inode through /proc/self/fd, never through a path the container
+ * can change. Kernels without openat2 (before 5.6) get a stricter walk
+ * that refuses symlinks and "..".
+ * ------------------------------------------------------------------- */
+
+#ifndef SYS_openat2
+#define SYS_openat2 437
+#endif
+struct l_open_how { unsigned long long flags, mode, resolve; };
+#define L_RESOLVE_NO_MAGICLINKS 0x02
+#define L_RESOLVE_IN_ROOT 0x10
+
+/* No openat2: every component a real directory, no symlinks, no ".." */
+static int walk_nofollow(int rfd, const char *rel, int flags, mode_t mode) {
+    char buf[4096];
+    if (strlen(rel) >= sizeof(buf)) { errno = ENAMETOOLONG; return -1; }
+    strcpy(buf, rel);
+    int dfd = dup(rfd);
+    if (dfd < 0) return -1;
+    char *save = NULL;
+    char *comp = strtok_r(buf, "/", &save);
+    while (comp) {
+        char *next = strtok_r(NULL, "/", &save);
+        if (strcmp(comp, "..") == 0) { close(dfd); errno = EXDEV; return -1; }
+        if (strcmp(comp, ".") == 0) { comp = next; continue; }
+        if (!next) {
+            int fd = openat(dfd, comp, flags | O_NOFOLLOW | O_CLOEXEC, mode);
+            int e = errno;
+            close(dfd);
+            errno = e;
+            return fd;
+        }
+        int nfd = openat(dfd, comp, O_PATH | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+        int e = errno;
+        close(dfd);
+        if (nfd < 0) { errno = e; return -1; }
+        dfd = nfd;
+        comp = next;
+    }
+    /* rel named the root itself */
+    int fd = openat(dfd, ".", (flags & ~(O_CREAT | O_EXCL | O_NOFOLLOW)) | O_CLOEXEC);
+    int e = errno;
+    close(dfd);
+    errno = e;
+    return fd;
+}
+
+int lochs_open_in_root(const char *root, const char *rel, int flags, mode_t mode) {
+    int rfd = open(root, O_PATH | O_DIRECTORY | O_CLOEXEC);
+    if (rfd < 0) return -1;
+    while (*rel == '/') rel++;
+    int fd;
+    if (!*rel) {
+        fd = openat(rfd, ".", (flags & ~(O_CREAT | O_EXCL | O_NOFOLLOW)) | O_CLOEXEC);
+    } else {
+        struct l_open_how how = { (unsigned long long)(flags | O_CLOEXEC),
+                                  (flags & O_CREAT) ? (unsigned long long)mode : 0,
+                                  L_RESOLVE_IN_ROOT | L_RESOLVE_NO_MAGICLINKS };
+        fd = (int)syscall(SYS_openat2, rfd, rel, &how, sizeof(how));
+        if (fd < 0 && (errno == ENOSYS || errno == E2BIG))
+            fd = walk_nofollow(rfd, rel, flags, mode);
+    }
+    int e = errno;
+    close(rfd);
+    errno = e;
+    return fd;
+}
+
+/* The directory holding rel's last component, and that component */
+static int parent_in_root(const char *root, const char *rel, char *name, size_t namesz) {
+    while (*rel == '/') rel++;
+    char dir[4096];
+    size_t n = strlen(rel);
+    while (n > 0 && rel[n - 1] == '/') n--;
+    if (n == 0 || n >= sizeof(dir)) { errno = EINVAL; return -1; }
+    memcpy(dir, rel, n);
+    dir[n] = '\0';
+    char *slash = strrchr(dir, '/');
+    const char *last = slash ? slash + 1 : dir;
+    if (strlen(last) >= namesz || strcmp(last, "..") == 0 || strcmp(last, ".") == 0) {
+        errno = EINVAL;
+        return -1;
+    }
+    strcpy(name, last);
+    if (slash) *slash = '\0';
+    else dir[0] = '\0';
+    return lochs_open_in_root(root, dir, O_PATH | O_DIRECTORY, 0);
+}
+
+int lochs_mkdir_in_root(const char *root, const char *rel, mode_t mode) {
+    while (*rel == '/') rel++;
+    char path[4096];
+    if (strlen(rel) >= sizeof(path)) { errno = ENAMETOOLONG; return -1; }
+    strcpy(path, rel);
+    /* Each prefix in turn: what exists is resolved inside the root */
+    for (char *p = path; ; p++) {
+        if (*p == '/' || *p == '\0') {
+            char c = *p;
+            *p = '\0';
+            if (path[0]) {
+                char name[256];
+                int dfd = parent_in_root(root, path, name, sizeof(name));
+                if (dfd < 0) return -1;
+                int r = mkdirat(dfd, name, mode);
+                int e = errno;
+                close(dfd);
+                if (r < 0 && e != EEXIST) { errno = e; return -1; }
+            }
+            *p = c;
+            if (c == '\0') break;
+        }
+    }
+    /* What is there now must be a directory (inside the root) */
+    int fd = lochs_open_in_root(root, rel, O_PATH | O_DIRECTORY, 0);
+    if (fd < 0) return -1;
+    close(fd);
+    return 0;
+}
+
+int lochs_unlink_in_root(const char *root, const char *rel, int is_dir) {
+    char name[256];
+    int dfd = parent_in_root(root, rel, name, sizeof(name));
+    if (dfd < 0) return -1;
+    int r = unlinkat(dfd, name, is_dir ? AT_REMOVEDIR : 0);
+    int e = errno;
+    close(dfd);
+    errno = e;
+    return r;
+}
+
+int lochs_symlink_in_root(const char *target, const char *root, const char *rel) {
+    char name[256];
+    int dfd = parent_in_root(root, rel, name, sizeof(name));
+    if (dfd < 0) return -1;
+    unlinkat(dfd, name, 0);   /* replace a file or link, never a directory */
+    int r = symlinkat(target, dfd, name);
+    int e = errno;
+    close(dfd);
+    errno = e;
+    return r;
+}
+
+/* The mount target: opened inside the root, a directory or regular file
+ * as asked (never a link or device), and as a path to that inode */
+static int target_in_root(const char *root, const char *rel, int dir, char *proc, size_t procsz) {
+    int fd = lochs_open_in_root(root, rel, O_PATH | O_NOFOLLOW, 0);
+    if (fd < 0) return -1;
+    struct stat st;
+    if (fstat(fd, &st) < 0 || (dir ? !S_ISDIR(st.st_mode) : !S_ISREG(st.st_mode))) {
+        close(fd);
+        errno = dir ? ENOTDIR : EINVAL;
+        return -1;
+    }
+    snprintf(proc, procsz, "/proc/self/fd/%d", fd);
+    return fd;
+}
+
+int lochs_mount_in_root(const char *src, const char *root, const char *rel, int dir,
+                        const char *type, unsigned long flags, const void *data) {
+    char proc[64];
+    int fd = target_in_root(root, rel, dir, proc, sizeof(proc));
+    if (fd < 0) return -1;
+    int r = mount(src, proc, type, flags, data);
+    int e = errno;
+    close(fd);
+    errno = e;
+    return r;
+}
+
+int lochs_remount_in_root(const char *root, const char *rel, unsigned long flags) {
+    char proc[64];
+    int fd = lochs_open_in_root(root, rel, O_PATH | O_NOFOLLOW, 0);
+    if (fd < 0) return -1;
+    snprintf(proc, sizeof(proc), "/proc/self/fd/%d", fd);
+    int r = mount(NULL, proc, NULL, flags | MS_REMOUNT, NULL);
+    int e = errno;
+    close(fd);
+    errno = e;
+    return r;
+}
+
+int lochs_umount_in_root(const char *root, const char *rel) {
+    char proc[64];
+    int fd = lochs_open_in_root(root, rel, O_PATH | O_NOFOLLOW, 0);
+    if (fd < 0) return -1;
+    snprintf(proc, sizeof(proc), "/proc/self/fd/%d", fd);
+    int r = umount2(proc, MNT_DETACH);
+    int e = errno;
+    close(fd);
+    errno = e;
+    return r;
+}
+
+/* A file to bind a device onto: an existing regular file, or a new one
+ * made as container root */
+int lochs_bind_file_in_root(const char *src, const char *root, const char *rel) {
+    int fd = lochs_open_in_root(root, rel, O_PATH | O_NOFOLLOW, 0);
+    if (fd < 0 && errno == ENOENT) {
+        lochs_croot_enter();
+        fd = lochs_open_in_root(root, rel, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0666);
+        lochs_croot_leave();
+    }
+    if (fd < 0) return -1;
+    close(fd);
+    return lochs_mount_in_root(src, root, rel, 0, NULL, MS_BIND, NULL);
+}
+
+int lochs_idmap_bind_in_root(const char *src, const char *root, const char *rel,
+                             uid_t uid_first, gid_t gid_first, uid_t host, unsigned count,
+                             int readonly, int nosuid) {
+    char proc[64];
+    int dfd = target_in_root(root, rel, 1, proc, sizeof(proc));
+    if (dfd < 0) return -1;
+    int ufd = userns_map(uid_first, gid_first, host, count);
+    int r = -1;
+    if (ufd >= 0) {
+        unsigned long long attrs = 0;
+        if (readonly) attrs |= 0x1;              /* MOUNT_ATTR_RDONLY */
+        if (nosuid) attrs |= 0x2 | 0x4;          /* MOUNT_ATTR_NOSUID | MOUNT_ATTR_NODEV */
+        r = idmap_mount_at(src, dfd, NULL, ufd, attrs);
+    }
+    int e = errno;
+    if (ufd >= 0) close(ufd);
+    close(dfd);
+    errno = e;
+    return r;
+}
+
+/* A directory the caller owns (as container root) made writable by its
+ * owner: FreeBSD images ship /dev as 0555, a devfs mount point */
+int lochs_owner_writable_in_root(const char *root, const char *rel) {
+    int fd = lochs_open_in_root(root, rel, O_RDONLY | O_DIRECTORY | O_NOFOLLOW, 0);
+    if (fd < 0) return -1;
+    struct stat st;
+    int r = 0;
+    if (fstat(fd, &st) == 0 && !(st.st_mode & S_IWUSR))
+        r = fchmod(fd, (st.st_mode | S_IWUSR) & 07777);
+    int e = errno;
+    close(fd);
+    errno = e;
+    return r;
 }

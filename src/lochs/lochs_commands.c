@@ -24,6 +24,7 @@
 #include <unistd.h>
 #include <getopt.h>
 #include <time.h>
+#include <fcntl.h>
 #include <sys/mount.h>
 #include <sys/stat.h>
 #include <stdint.h>
@@ -117,9 +118,11 @@ typedef struct {
 static int get_bsdulator_jid(const char *jail_name, const char *root) {
     /* Inside a container the engine keeps it in the container's /tmp; that
      * file belongs to the container, so it is read as untrusted data */
-    char in_root[LOCHS_MAX_PATH + 64];
-    snprintf(in_root, sizeof(in_root), "%s%s", root ? root : "", BSDULATOR_JAIL_STATE);
-    FILE *f = root && root[0] ? fopen(in_root, "rb") : NULL;
+    FILE *f = NULL;
+    if (root && root[0]) {
+        int fd = lochs_open_in_root(root, BSDULATOR_JAIL_STATE, O_RDONLY | O_NOFOLLOW, 0);
+        if (fd >= 0 && !(f = fdopen(fd, "rb"))) close(fd);
+    }
     if (!f) f = fopen(BSDULATOR_JAIL_STATE, "rb");
     if (!f) return -1;
     
@@ -778,17 +781,23 @@ static void stop_port_forward(pid_t pid) {
  * Called from lochs_cmd_start() after overlay mount.
  */
 static int lochs_devfs_setup(lochs_jail_t *jail) {
-    char p1[LOCHS_MAX_PATH + 32], p2[LOCHS_MAX_PATH + 32], p3[LOCHS_MAX_PATH + 32];
+    /*
+     * Everything here is a path inside the container, which it may have
+     * changed while it ran: resolved inside its root (lochs_ns.h), made
+     * as container root, and mounted onto the very file that was opened.
+     */
+    const char *root = jail->path;
 
-    /* Create /dev directory tree */
-    {
-        const char *argv[] = { "mkdir", "-p",
-            jail_subpath(p1, sizeof(p1), jail, "/dev/pts"),
-            jail_subpath(p3, sizeof(p3), jail, "/dev/shm"), NULL };
-        if (lochs_run(argv, LOCHS_RUN_AS_CROOT) != 0) {
-            fprintf(stderr, "Warning: failed to create /dev directories\n");
-            return -1;
-        }
+    lochs_croot_enter();
+    lochs_mkdir_in_root(root, "/dev", 0755);
+    lochs_owner_writable_in_root(root, "/dev");
+    int dirs = lochs_mkdir_in_root(root, "/dev/pts", 0755);
+    if (dirs == 0) dirs = lochs_mkdir_in_root(root, "/dev/shm", 01777);
+    if (dirs == 0) dirs = lochs_mkdir_in_root(root, "/proc", 0555);
+    lochs_croot_leave();
+    if (dirs != 0) {
+        fprintf(stderr, "Warning: failed to create /dev directories: %s\n", strerror(errno));
+        return -1;
     }
 
     /* Bind-mount standard devices from host */
@@ -796,29 +805,28 @@ static int lochs_devfs_setup(lochs_jail_t *jail) {
         "null", "zero", "random", "urandom", "tty", NULL
     };
     for (int i = 0; devices[i]; i++) {
-        char host_dev[64], suffix[64];
+        char host_dev[64];
         snprintf(host_dev, sizeof(host_dev), "/dev/%s", devices[i]);
-        snprintf(suffix, sizeof(suffix), "/dev/%s", devices[i]);
-        jail_subpath(p1, sizeof(p1), jail, suffix);
-
-        /* Create target file for bind mount */
-        const char *touch_argv[] = { "touch", p1, NULL };
-        lochs_run(touch_argv, LOCHS_RUN_QUIET | LOCHS_RUN_AS_CROOT);
-        /* Bind mount from host */
-        const char *mount_argv[] = { "mount", "--bind", host_dev, p1, NULL };
-        if (lochs_run(mount_argv, LOCHS_RUN_QUIET) != 0) {
-            fprintf(stderr, "  Warning: failed to mount /dev/%s\n", devices[i]);
-        }
+        if (lochs_bind_file_in_root(host_dev, root, host_dev) != 0)
+            fprintf(stderr, "  Warning: failed to mount /dev/%s: %s\n", devices[i], strerror(errno));
     }
 
-    /* Mount devpts for PTY support */
+    /* devpts for PTY support */
+    if (lochs_mount_in_root("devpts", root, "/dev/pts", 1, "devpts", 0,
+                            "newinstance,ptmxmode=0666") != 0)
+        fprintf(stderr, "  Warning: failed to mount /dev/pts: %s\n", strerror(errno));
+
+    lochs_croot_enter();
+    /* Older lochs made /dev/fd a directory, and the link went inside it */
     {
-        const char *argv[] = { "mount", "-t", "devpts", "devpts",
-            jail_subpath(p1, sizeof(p1), jail, "/dev/pts"),
-            "-o", "newinstance,ptmxmode=0666", NULL };
-        lochs_run(argv, LOCHS_RUN_QUIET);
+        int fd = lochs_open_in_root(root, "/dev/fd", O_PATH | O_NOFOLLOW, 0);
+        struct stat st;
+        if (fd >= 0 && fstat(fd, &st) == 0 && S_ISDIR(st.st_mode)) {
+            lochs_unlink_in_root(root, "/dev/fd/fd", 0);
+            lochs_unlink_in_root(root, "/dev/fd", 1);
+        }
+        if (fd >= 0) close(fd);
     }
-
     /* /dev/ptmx and convenience symlinks */
     static const char *links[][2] = {
         { "pts/ptmx",         "/dev/ptmx" },
@@ -827,33 +835,12 @@ static int lochs_devfs_setup(lochs_jail_t *jail) {
         { "/proc/self/fd/1",  "/dev/stdout" },
         { "/proc/self/fd/2",  "/dev/stderr" },
     };
-    /* Older lochs made /dev/fd a directory, and the link went inside it */
-    {
-        struct stat st;
-        jail_subpath(p1, sizeof(p1), jail, "/dev/fd");
-        if (lstat(p1, &st) == 0 && S_ISDIR(st.st_mode)) {
-            jail_subpath(p2, sizeof(p2), jail, "/dev/fd/fd");
-            lochs_croot_enter();
-            unlink(p2);
-            rmdir(p1);
-            lochs_croot_leave();
-        }
-    }
-    for (size_t i = 0; i < sizeof(links) / sizeof(links[0]); i++) {
-        const char *argv[] = { "ln", "-sf", links[i][0],
-            jail_subpath(p1, sizeof(p1), jail, links[i][1]), NULL };
-        lochs_run(argv, LOCHS_RUN_QUIET | LOCHS_RUN_AS_CROOT);
-    }
+    for (size_t i = 0; i < sizeof(links) / sizeof(links[0]); i++)
+        lochs_symlink_in_root(links[i][0], root, links[i][1]);
+    lochs_croot_leave();
 
     /* /proc is mounted by the container's PID 1 (lochs_ns.c), so it
      * shows the container's processes and not the host's */
-    {
-        const char *mk_argv[] = { "mkdir", "-p",
-            jail_subpath(p1, sizeof(p1), jail, "/proc"), NULL };
-        lochs_run(mk_argv, LOCHS_RUN_AS_CROOT);
-    }
-
-    printf("  Devices: /dev mounted\n");
     return 0;
 }
 
@@ -862,18 +849,14 @@ static int lochs_devfs_setup(lochs_jail_t *jail) {
  * Called from lochs_cmd_stop() before unmounting volumes/overlay.
  */
 static void lochs_devfs_teardown(lochs_jail_t *jail) {
-    char p[LOCHS_MAX_PATH + 32];
 
     /* Unmount /proc, devpts, then the individual devices */
     static const char *targets[] = {
         "/proc", "/dev/pts", "/dev/null", "/dev/zero", "/dev/random",
         "/dev/urandom", "/dev/tty", NULL
     };
-    for (int i = 0; targets[i]; i++) {
-        const char *argv[] = { "umount",
-            jail_subpath(p, sizeof(p), jail, targets[i]), NULL };
-        lochs_run(argv, LOCHS_RUN_QUIET);
-    }
+    for (int i = 0; targets[i]; i++)
+        lochs_umount_in_root(jail->path, targets[i]);
 
     printf("  Devices: /dev unmounted\n");
 }
@@ -1012,8 +995,6 @@ int lochs_cmd_start(int argc, char **argv) {
         printf("Mounting volumes...\n");
         for (int i = 0; i < jail->volume_count; i++) {
             lochs_volume_t *v = &jail->volumes[i];
-            char mount_point[2048];
-
             /* Skip volumes that couldn't be resolved */
             if (v->host_path[0] == '\0') {
                 fprintf(stderr, "  Warning: skipping unresolved volume '%s'\n",
@@ -1021,10 +1002,15 @@ int lochs_cmd_start(int argc, char **argv) {
                 continue;
             }
 
-            /* Create mount point in container */
-            snprintf(mount_point, sizeof(mount_point), "%s%s", jail->path, v->container_path);
-            const char *mkdir_argv[] = { "mkdir", "-p", mount_point, NULL };
-            lochs_run(mkdir_argv, LOCHS_RUN_AS_CROOT);
+            /* Create mount point in container (resolved inside it) */
+            lochs_croot_enter();
+            int mk = lochs_mkdir_in_root(jail->path, v->container_path, 0755);
+            lochs_croot_leave();
+            if (mk != 0) {
+                fprintf(stderr, "  Warning: no mount point %s in the container: %s\n",
+                        v->container_path, strerror(errno));
+                continue;
+            }
 
             /*
              * Ownership (see lochs_ns.c). A named volume keeps container
@@ -1042,8 +1028,8 @@ int lochs_cmd_start(int argc, char **argv) {
                 snprintf(key, sizeof(key), "volume.%s", v->volume_name);
                 if (idmapped) {
                     lochs_tree_ids(key, v->host_path, 0);
-                    done = lochs_idmap_bind(v->host_path, mount_point, 0, 0, ids,
-                                            LOCHS_ID_COUNT, v->readonly, 0) == 0;
+                    done = lochs_idmap_bind_in_root(v->host_path, jail->path, v->container_path,
+                                                    0, 0, ids, LOCHS_ID_COUNT, v->readonly, 0) == 0;
                     if (!done)
                         fprintf(stderr, "  Warning: cannot idmap volume '%s' (%s)\n",
                                 v->volume_name, strerror(errno));
@@ -1055,8 +1041,8 @@ int lochs_cmd_start(int argc, char **argv) {
                 if (stat(v->host_path, &vst) != 0) {
                     fprintf(stderr, "  Warning: %s: %s\n", v->host_path, strerror(errno));
                 } else if (idmapped && vst.st_uid != 0) {
-                    done = lochs_idmap_bind(v->host_path, mount_point, vst.st_uid, vst.st_gid,
-                                            ids, 1, v->readonly, 1) == 0;
+                    done = lochs_idmap_bind_in_root(v->host_path, jail->path, v->container_path,
+                                                    vst.st_uid, vst.st_gid, ids, 1, v->readonly, 1) == 0;
                     if (done)
                         how = " (its owner is container root)";
                     else
@@ -1067,17 +1053,18 @@ int lochs_cmd_start(int argc, char **argv) {
             }
 
             if (!done) {
-                const char *bind_argv[] = { "mount", "--bind", v->host_path, mount_point, NULL };
-                if (lochs_run(bind_argv, 0) != 0) {
-                    fprintf(stderr, "  Warning: Failed to mount %s\n", v->host_path);
+                if (lochs_mount_in_root(v->host_path, jail->path, v->container_path, 1,
+                                        NULL, MS_BIND, NULL) != 0) {
+                    fprintf(stderr, "  Warning: Failed to mount %s: %s\n", v->host_path,
+                            strerror(errno));
                     continue;
                 }
                 /* Make read-only if requested */
-                if (v->readonly) {
-                    const char *ro_argv[] = { "mount", "-o", "remount,ro,bind",
-                                              mount_point, NULL };
-                    lochs_run(ro_argv, 0);
-                }
+                if (v->readonly &&
+                    lochs_remount_in_root(jail->path, v->container_path,
+                                          MS_BIND | MS_RDONLY) != 0)
+                    fprintf(stderr, "  Warning: %s is not read-only: %s\n", v->container_path,
+                            strerror(errno));
                 done = 1;
             }
             if (v->volume_name[0]) {
@@ -1096,11 +1083,14 @@ int lochs_cmd_start(int argc, char **argv) {
 
     /* Write environment file for container */
     if (jail->env_count > 0) {
-        char env_file[2048];
-        snprintf(env_file, sizeof(env_file), "%s/.lochs_env", jail->path);
+        /* lochs' own file: whatever the container left there goes */
         lochs_croot_enter();
-        FILE *ef = fopen(env_file, "w");
+        lochs_unlink_in_root(jail->path, "/.lochs_env", 0);
+        int efd = lochs_open_in_root(jail->path, "/.lochs_env",
+                                     O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0644);
         lochs_croot_leave();
+        FILE *ef = efd >= 0 ? fdopen(efd, "w") : NULL;
+        if (efd >= 0 && !ef) close(efd);
         if (ef) {
             for (int i = 0; i < jail->env_count; i++) {
                 /* Quote the value so the jail's shell reads it literally */
@@ -1125,10 +1115,8 @@ int lochs_cmd_start(int argc, char **argv) {
     /* The engine keeps its jail registry in the container's /tmp (its
      * tracer runs inside): one left from the last run is stale */
     {
-        char reg[LOCHS_MAX_PATH + 64];
-        snprintf(reg, sizeof(reg), "%s%s", jail->path, BSDULATOR_JAIL_STATE);
         lochs_croot_enter();
-        unlink(reg);
+        lochs_unlink_in_root(jail->path, BSDULATOR_JAIL_STATE, 0);
         lochs_croot_leave();
     }
 
@@ -1324,11 +1312,7 @@ int lochs_cmd_stop(int argc, char **argv) {
         printf("Unmounting volumes...\n");
         for (int i = jail->volume_count - 1; i >= 0; i--) {
             lochs_volume_t *v = &jail->volumes[i];
-            char mount_point[2048];
-
-            snprintf(mount_point, sizeof(mount_point), "%s%s", jail->path, v->container_path);
-            const char *umount_argv[] = { "umount", mount_point, NULL };
-            lochs_run(umount_argv, LOCHS_RUN_QUIET);
+            lochs_umount_in_root(jail->path, v->container_path);
         }
     }
     
@@ -1350,11 +1334,8 @@ int lochs_cmd_stop(int argc, char **argv) {
     lochs_ns_stop(jail->name);
 
     /* Volumes are mounts inside the overlay: off before it */
-    for (int i = 0; i < jail->volume_count; i++) {
-        char mp[2048];
-        snprintf(mp, sizeof(mp), "%s%s", jail->path, jail->volumes[i].container_path);
-        umount2(mp, MNT_DETACH);
-    }
+    for (int i = 0; i < jail->volume_count; i++)
+        lochs_umount_in_root(jail->path, jail->volumes[i].container_path);
     if (!jail->network[0] && strncmp(jail->netns, "lochs-", 6) == 0) {
         lochs_ns_net_down(jail->name);
         jail->netns[0] = '\0';

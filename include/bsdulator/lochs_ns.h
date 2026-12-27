@@ -81,4 +81,30 @@ void lochs_ns_net_down(const char *name);
 /* The container's IP from lochs_ns_net_up, or NULL */
 const char *lochs_ns_ip(const char *name);
 
+/*
+ * Paths inside a container's filesystem (root: its root on the host, rel:
+ * the path as the container sees it). Every symlink is resolved inside
+ * root, never to a host file; mounts go onto the inode that was opened.
+ * All return -1 with errno on failure.
+ */
+int lochs_open_in_root(const char *root, const char *rel, int flags, mode_t mode);
+/* mkdir -p; new directories belong to whoever creates them (wrap in
+ * lochs_croot_enter for container root) */
+int lochs_mkdir_in_root(const char *root, const char *rel, mode_t mode);
+int lochs_unlink_in_root(const char *root, const char *rel, int is_dir);
+int lochs_symlink_in_root(const char *target, const char *root, const char *rel);
+/* Mount onto a directory (dir) or regular file at rel; never a link */
+int lochs_mount_in_root(const char *src, const char *root, const char *rel, int dir,
+                        const char *type, unsigned long flags, const void *data);
+int lochs_remount_in_root(const char *root, const char *rel, unsigned long flags);
+int lochs_umount_in_root(const char *root, const char *rel);
+/* Make a directory at rel writable by its owner (the caller) */
+int lochs_owner_writable_in_root(const char *root, const char *rel);
+/* Bind a host device onto rel, made as container root if missing */
+int lochs_bind_file_in_root(const char *src, const char *root, const char *rel);
+/* lochs_idmap_bind onto a directory at rel */
+int lochs_idmap_bind_in_root(const char *src, const char *root, const char *rel,
+                             uid_t uid_first, gid_t gid_first, uid_t host, unsigned count,
+                             int readonly, int nosuid);
+
 #endif /* LOCHS_NS_H */
