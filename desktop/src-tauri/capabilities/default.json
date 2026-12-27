@@ -1,0 +1,7 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "default",
+  "description": "None: the splash screen and the dashboard page get no native APIs. The app drives both from Rust.",
+  "windows": [],
+  "permissions": []
+}

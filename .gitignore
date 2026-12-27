@@ -75,3 +75,7 @@ desktop.ini
 # Docker
 .docker/
 tests/test_lochs_exec
+
+# Lochs Desktop (Tauri) build output
+/desktop/src-tauri/target/
+/desktop/src-tauri/gen/
