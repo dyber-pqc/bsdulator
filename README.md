@@ -197,7 +197,7 @@ Environment:
 - **No Capsicum.** Programs that use casper fail, for example `wc: Unable to initialize casper`.
 - **Outside a jail, some paths are the host's.** Without a jail the FreeBSD root is only reached by translating system paths (`/bin/`, `/lib/`, `/etc/`, ...), so `ls /` lists the host's root. Inside a jail everything is the container's.
 - **Speed.** ptrace adds two context switches per system call.
-- **Dashboard.** `lochs dashboard` listens on 127.0.0.1 by default and requires a bearer token; `--listen 0.0.0.0` exposes it, and anyone with the token can run commands in containers.
+- **Dashboard (Lochs Desktop).** `lochs dashboard` serves the Lochs Desktop app at http://localhost:8420 and prints a sign-in link carrying its token. It shows containers with live CPU and memory, logs, a shell, files and stats per container, plus images, volumes, builds, the Lochs Hub catalog and the machine's isolation status. It listens on 127.0.0.1 by default and every API call needs the bearer token. The API serves only its own page: no cross-origin access, no non-loopback Host names (so no DNS rebinding), and the page refuses to be framed. `--listen 0.0.0.0` exposes it, and anyone with the token can run commands in containers. The page is `src/lochs/dashboard/index.html`, embedded by `scripts/embed_dashboard.py`.
 
 These are the first items on the engine roadmap.
 
@@ -241,7 +241,7 @@ bsdulator/
 - [x] Full jail lifecycle (create, list, exec, remove)
 - [x] VNET with bridge networking
 - [x] Lochs CLI with Lochfile and compose support
-- [x] Web dashboard (`lochs dashboard`)
+- [x] Lochs Desktop web app (`lochs dashboard`)
 - [x] Resource limits (memory, processes, CPU via cgroups v2), on by default
 
 ### In Progress

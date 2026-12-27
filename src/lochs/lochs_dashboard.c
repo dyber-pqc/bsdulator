@@ -30,6 +30,8 @@
 #include <errno.h>
 #include <stdarg.h>
 #include <stdint.h>
+#include <sys/statvfs.h>
+#include <sys/utsname.h>
 #include "bsdulator/lochs.h"
 #include "bsdulator/lochs_exec.h"
 #include "bsdulator/lochs_ns.h"
@@ -266,6 +268,7 @@ typedef struct {
     int body_len;
     int content_length;
     char authorization[128]; /* Authorization header value */
+    char host[128];          /* Host header value */
 } http_request_t;
 
 /* Extract a quoted string value from JSON: "key":"value" → value */
@@ -351,16 +354,31 @@ static int parse_request(const char *raw, int raw_len, http_request_t *req) {
         }
     }
 
-    /* Extract Authorization header */
-    const char *auth_hdr = strstr(raw, "Authorization: ");
-    if (!auth_hdr) auth_hdr = strstr(raw, "authorization: ");
-    if (auth_hdr) {
-        auth_hdr += 15; /* Skip "Authorization: " */
-        int ai = 0;
-        while (*auth_hdr && *auth_hdr != '\r' && *auth_hdr != '\n'
-               && ai < (int)sizeof(req->authorization) - 1)
-            req->authorization[ai++] = *auth_hdr++;
-        req->authorization[ai] = '\0';
+    /* Headers: only from the header block (never the body), names in any
+     * case */
+    const char *hend = strstr(raw, "\r\n\r\n");
+    if (!hend) hend = raw + raw_len;
+    const char *line = strstr(raw, "\r\n");
+    while (line && line < hend) {
+        line += 2;
+        const char *eol = strstr(line, "\r\n");
+        if (!eol || eol > hend) eol = hend;
+        char *dst = NULL;
+        size_t dsz = 0, skip = 0;
+        if (strncasecmp(line, "Authorization:", 14) == 0) {
+            dst = req->authorization; dsz = sizeof(req->authorization); skip = 14;
+        } else if (strncasecmp(line, "Host:", 5) == 0) {
+            dst = req->host; dsz = sizeof(req->host); skip = 5;
+        }
+        if (dst) {
+            const char *v = line + skip;
+            while (v < eol && *v == ' ') v++;
+            size_t vl = (size_t)(eol - v);
+            if (vl >= dsz) vl = dsz - 1;
+            memcpy(dst, v, vl);
+            dst[vl] = '\0';
+        }
+        line = eol;
     }
 
     return 0;
@@ -368,9 +386,11 @@ static int parse_request(const char *raw, int raw_len, http_request_t *req) {
 
 static void send_response(int fd, int status, const char *content_type,
                            const char *body, int body_len) {
-    char header[512];
+    char header[1024];
     const char *reason = "OK";
     if (status == 401) reason = "Unauthorized";
+    else if (status == 403) reason = "Forbidden";
+    else if (status == 405) reason = "Method Not Allowed";
     else if (status == 404) reason = "Not Found";
     else if (status == 400) reason = "Bad Request";
     else if (status == 500) reason = "Internal Server Error";
@@ -379,11 +399,19 @@ static void send_response(int fd, int status, const char *content_type,
         "HTTP/1.1 %d %s\r\n"
         "Content-Type: %s\r\n"
         "Content-Length: %d\r\n"
-        "Access-Control-Allow-Origin: *\r\n"
-        "Access-Control-Allow-Methods: GET, POST, DELETE, OPTIONS\r\n"
+        "X-Content-Type-Options: nosniff\r\n"
+        "Referrer-Policy: no-referrer\r\n"
+        "Cache-Control: no-store\r\n"
+        "%s"
         "Connection: close\r\n"
         "\r\n",
-        status, reason, content_type, body_len);
+        status, reason, content_type, body_len,
+        strncmp(content_type, "text/html", 9) == 0
+            ? "Content-Security-Policy: default-src 'self'; script-src 'self' 'unsafe-inline'; "
+              "style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; "
+              "frame-ancestors 'none'; base-uri 'none'; form-action 'none'\r\n"
+              "X-Frame-Options: DENY\r\n"
+            : "");
 
     /* Send header */
     ssize_t w = write(fd, header, (size_t)hlen);
@@ -485,7 +513,9 @@ static int serialize_container(char *buf, int pos, int max, lochs_jail_t *j) {
     pos = jappend(buf, pos, max, "\"created_at\":%ld,", (long)j->created_at);
     pos = jappend(buf, pos, max, "\"started_at\":%ld,", (long)j->started_at);
 
-    json_esc(esc, sizeof(esc), j->ip4_addr);
+    /* The jail's own address, else its network namespace's */
+    const char *ip = j->ip4_addr[0] ? j->ip4_addr : lochs_ns_ip(j->name);
+    json_esc(esc, sizeof(esc), ip ? ip : "");
     pos = jappend(buf, pos, max, "\"ip4_addr\":\"%s\",", esc);
     json_esc(esc, sizeof(esc), j->network);
     pos = jappend(buf, pos, max, "\"network\":\"%s\",", esc);
@@ -632,6 +662,10 @@ static void api_container_action(int fd, const char *path_after) {
         if (ok)
             ok = (lochs_capture(start_argv, output + used, sizeof(output) - used) == 0);
         reply_output(fd, ok, output);
+    } else if (strcmp(action, "rm") == 0) {
+        /* Delete removes a running container too, as Docker's does */
+        const char *argv[] = { lochs_bin, "rm", "-f", name, NULL };
+        run_and_reply(fd, argv, 4096);
     } else {
         const char *argv[] = { lochs_bin, action, name, NULL };
         run_and_reply(fd, argv, 4096);
@@ -690,6 +724,7 @@ static void api_container_logs(int fd, const char *name) {
 
 /* GET /api/stats/<name> */
 static void api_container_stats(int fd, const char *name) {
+    if (!lochs_valid_name(name)) { send_error(fd, 400, "invalid name"); return; }
     long long cpu_usec = cgroup_read_cpu_usec(name);
     long long mem = cgroup_read_ll(name, "memory.current");
     long long mem_max = cgroup_read_ll(name, "memory.max");
@@ -722,6 +757,7 @@ static void api_container_stats(int fd, const char *name) {
 
 /* GET /api/stats/<name>/history */
 static void api_stats_history(int fd, const char *name) {
+    if (!lochs_valid_name(name)) { send_error(fd, 400, "invalid name"); return; }
     stats_history_t *h = stats_history_get(name);
     char *buf = malloc(65536);
     if (!buf) { send_error(fd, 500, "out of memory"); return; }
@@ -1105,6 +1141,7 @@ static void api_image_pull(int fd, http_request_t *req) {
 
 /* GET /api/logs/<name>/download — Raw log file download */
 static void api_logs_download(int fd, const char *name) {
+    if (!lochs_valid_name(name)) { send_error(fd, 400, "invalid name"); return; }
     char path[512];
     snprintf(path, sizeof(path), "%s/%s.log", LOG_DIR, name);
 
@@ -1136,7 +1173,7 @@ static void api_logs_download(int fd, const char *name) {
         "Content-Type: text/plain; charset=utf-8\r\n"
         "Content-Length: %zu\r\n"
         "Content-Disposition: attachment; filename=\"%s.log\"\r\n"
-        "Access-Control-Allow-Origin: *\r\n"
+        "X-Content-Type-Options: nosniff\r\n"
         "Connection: close\r\n\r\n",
         nread, name);
     ssize_t w = write(fd, header, (size_t)hlen);
@@ -1180,6 +1217,97 @@ static int dashboard_start_tls(int http_port, int tls_port,
     fprintf(stderr, "TLS proxy: socat pid=%d, port %d -> %d\n",
             pid, tls_port, http_port);
     return 0;
+}
+
+/* GET /api/machine — the engine, its limits and the host's resources */
+static long long file_ll(const char *path) {
+    FILE *f = fopen(path, "r");
+    if (!f) return -1;
+    long long v = -1;
+    if (fscanf(f, "%lld", &v) != 1) v = -1;
+    fclose(f);
+    return v;
+}
+
+static long long meminfo_kb(const char *key) {
+    FILE *f = fopen("/proc/meminfo", "r");
+    if (!f) return -1;
+    char line[256];
+    size_t kl = strlen(key);
+    long long v = -1;
+    while (fgets(line, sizeof(line), f)) {
+        if (strncmp(line, key, kl) == 0 && line[kl] == ':') { v = atoll(line + kl + 1); break; }
+    }
+    fclose(f);
+    return v;
+}
+
+static void api_machine(int fd) {
+    struct utsname u;
+    if (uname(&u) != 0) memset(&u, 0, sizeof(u));
+    long ncpu = sysconf(_SC_NPROCESSORS_ONLN);
+    long long mem_total = meminfo_kb("MemTotal");
+    long long cg_mem = cgroup_read_ll("", "memory.current");
+    long long cg_mem_max = cgroup_read_ll("", "memory.max");
+    long long cg_pids_max = cgroup_read_ll("", "pids.max");
+    long long cg_cpu = cgroup_read_cpu_usec("");
+    char cpu_max[64] = "";
+    FILE *f = fopen(CGROUP_LOCHS "/cpu.max", "r");
+    if (f) {
+        if (!fgets(cpu_max, sizeof(cpu_max), f)) cpu_max[0] = '\0';
+        cpu_max[strcspn(cpu_max, "\n")] = '\0';
+        fclose(f);
+    }
+    struct statvfs sv;
+    long long disk_total = -1, disk_free = -1;
+    if (statvfs("/var/lib/lochs", &sv) == 0) {
+        disk_total = (long long)sv.f_blocks * (long long)sv.f_frsize;
+        disk_free = (long long)sv.f_bavail * (long long)sv.f_frsize;
+    }
+    int wsl = strstr(u.release, "microsoft") != NULL || strstr(u.release, "WSL") != NULL;
+    int idmap = lochs_idmap_supported();
+    int userns = file_ll("/proc/sys/user/max_user_namespaces") > 0;
+    int cg2 = access(CGROUP_LOCHS, F_OK) == 0;
+    char rel[160], esc_cpu[128];
+    json_esc(rel, sizeof(rel), u.release);
+    json_esc(esc_cpu, sizeof(esc_cpu), cpu_max);
+    char buf[1536];
+    int len = snprintf(buf, sizeof(buf),
+        "{\"version\":\"%s\",\"engine\":\"bsdulator %s\",\"freebsd_abi\":\"15.0-RELEASE\","
+        "\"kernel\":\"%s\",\"backend\":\"%s\",\"cpus\":%ld,\"memory_total\":%lld,"
+        "\"containers_memory\":%lld,\"containers_memory_max\":%lld,\"containers_pids_max\":%lld,"
+        "\"containers_cpu_usec\":%lld,\"containers_cpu_max\":\"%s\",\"disk_total\":%lld,\"disk_free\":%lld,"
+        "\"time\":%ld,\"isolation\":{\"user_namespaces\":%s,\"idmapped_layers\":%s,"
+        "\"cgroups_v2\":%s,\"seccomp\":true,\"pivot_root\":true,\"unprivileged_tracer\":%s}}",
+        LOCHS_VERSION, LOCHS_VERSION,
+        rel, wsl ? "WSL2" : "Linux", ncpu, mem_total > 0 ? mem_total * 1024 : -1,
+        cg_mem, cg_mem_max, cg_pids_max, cg_cpu, esc_cpu, disk_total, disk_free,
+        (long)time(NULL), userns ? "true" : "false", idmap ? "true" : "false",
+        cg2 ? "true" : "false", userns ? "true" : "false");
+    send_json(fd, 200, buf, len);
+}
+
+/* GET /api/hub — the official image catalog */
+static void api_hub(int fd) {
+    char *buf = malloc(65536);
+    if (!buf) { send_error(fd, 500, "out of memory"); return; }
+    int pos = 0, max = 65536, n = 0;
+    pos = jappend(buf, pos, max, "{\"images\":[");
+    const char *name, *tag, *desc;
+    size_t size_mb;
+    int alias;
+    for (int i = 0; lochs_official_image_at(i, &name, &tag, &desc, &size_mb, &alias); i++) {
+        if (alias) continue;
+        char ne[128], te[64], de[256];
+        json_esc(ne, sizeof(ne), name);
+        json_esc(te, sizeof(te), tag);
+        json_esc(de, sizeof(de), desc);
+        pos = jappend(buf, pos, max, "%s{\"name\":\"%s\",\"tag\":\"%s\",\"description\":\"%s\",\"size_mb\":%zu}",
+                      n++ ? "," : "", ne, te, de, size_mb);
+    }
+    pos = jappend(buf, pos, max, "],\"total\":%d}", n);
+    send_json(fd, 200, buf, pos);
+    free(buf);
 }
 
 /* ====================================================================
@@ -1269,10 +1397,23 @@ static void handle_request(int client_fd, http_request_t *req) {
     /* Reload state on every request for freshness */
     lochs_state_load();
 
-    /* Handle CORS preflight */
+    /* Only the dashboard's own page talks to it: no cross-origin access
+     * (no CORS headers, no preflight), and on loopback the Host must be
+     * a loopback name, so a web page cannot reach it by DNS rebinding */
     if (strcmp(req->method, "OPTIONS") == 0) {
-        send_response(client_fd, 200, "text/plain", "", 0);
+        send_error(client_fd, 405, "method not allowed");
         return;
+    }
+    if (strcmp(listen_addr, "127.0.0.1") == 0) {
+        char h[128];
+        safe_strcpy(h, req->host, sizeof(h));
+        char *colon = strrchr(h, ':');
+        if (colon && !strchr(colon, ']')) *colon = '\0';
+        if (strcmp(h, "localhost") != 0 && strcmp(h, "127.0.0.1") != 0 &&
+            strcmp(h, "[::1]") != 0) {
+            send_error(client_fd, 403, "forbidden host");
+            return;
+        }
     }
 
     /* Authentication check for API endpoints (skip /api/auth login) */
@@ -1312,6 +1453,14 @@ static void handle_request(int client_fd, http_request_t *req) {
         }
         if (strcmp(req->path, "/api/volumes") == 0) {
             api_volumes_list(client_fd);
+            return;
+        }
+        if (strcmp(req->path, "/api/machine") == 0) {
+            api_machine(client_fd);
+            return;
+        }
+        if (strcmp(req->path, "/api/hub") == 0) {
+            api_hub(client_fd);
             return;
         }
 
@@ -1494,7 +1643,7 @@ static int dashboard_serve(int port, const char *ssl_cert, const char *ssl_key) 
 
     fprintf(stderr, "Dashboard listening on port %d\n", port);
     if (auth_enabled)
-        fprintf(stderr, "Auth token: %s\n", auth_token);
+        fprintf(stderr, "Open: http://localhost:%d/#token=%s\n", port, auth_token);
 
     while (dashboard_running) {
         /* Use select with 1 second timeout to check running flag */

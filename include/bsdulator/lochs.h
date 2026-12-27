@@ -320,6 +320,9 @@ int lochs_cgroup_join(const char *name);
 int64_t lochs_cgroup_default_memory(void);
 int lochs_cgroup_default_pids(void);
 int64_t lochs_parse_memory_size(const char *str);
+/* The official image catalog, entry i; 0 past the end (lochs_images.c) */
+int lochs_official_image_at(int i, const char **name, const char **tag, const char **desc,
+                            size_t *size_mb, int *alias);
 int lochs_parse_cpus(const char *str);
 
 /* Health check management (lochs_health.c) */

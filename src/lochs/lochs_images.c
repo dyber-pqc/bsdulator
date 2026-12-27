@@ -257,6 +257,22 @@ typedef struct {
 
 /* Local image database */
 static lochs_image_t local_images[128];
+/* The official catalog, entry i (for the dashboard's Hub). Returns 0 past
+ * the end. */
+static int is_alias(const char *name);
+int lochs_official_image_at(int i, const char **name, const char **tag, const char **desc,
+                            size_t *size_mb, int *alias) {
+    if (i < 0) return 0;
+    for (int k = 0; k <= i; k++)
+        if (!official_images[k].name) return 0;
+    *name = official_images[i].name;
+    *tag = official_images[i].tag;
+    *desc = official_images[i].description;
+    *size_mb = official_images[i].size_mb;
+    *alias = is_alias(official_images[i].name);
+    return 1;
+}
+
 static int local_image_count = 0;
 
 #define IMAGE_DB_FILE "/var/lib/lochs/images.dat"

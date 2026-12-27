@@ -1,0 +1,747 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Lochs Desktop</title>
+<style>
+:root{
+  --bg:#0d1014;--bar:#10141a;--card:#121821;--card2:#161b22;--line:#1f262f;--line2:#262e38;--row:#1d242d;
+  --text:#e8eaed;--soft:#c9cfd5;--muted:#9aa3ad;--faint:#8a939d;
+  --river:#ff5a5f;--riverText:#ff8f92;--btn:#e5383d;--cream:#fdf3df;--ok:#34d399;--okBg:#0f2a20;--warn:#f5b14c;
+  --danger:#ffb1b3;--dangerBg:#1e1517;--dangerLine:#4a2629;--sel:#22171a;--selText:#ffc2c3;
+  --mono:"JetBrains Mono","Cascadia Mono","Cascadia Code",Consolas,ui-monospace,"SFMono-Regular",Menlo,monospace;
+}
+*{box-sizing:border-box}
+html,body{margin:0;height:100%;background:var(--bg);color:var(--text);font:14px/1.45 Inter,"Segoe UI Variable","Segoe UI",system-ui,-apple-system,sans-serif}
+a{color:var(--riverText)}a:hover{color:var(--selText)}
+button{font:inherit;cursor:pointer;color:inherit}
+button:disabled{opacity:.5;cursor:default}
+input,textarea,select{font:inherit;color:var(--text)}
+:focus-visible{outline:2px solid var(--river);outline-offset:2px}
+.sr{position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0 0 0 0);white-space:nowrap}
+#root{min-height:100%}.app{min-height:100vh;display:flex;flex-direction:column}
+.top{display:flex;flex-wrap:wrap;align-items:center;gap:16px;padding:10px 16px;background:var(--bar);border-bottom:1px solid var(--line)}
+.brand{flex:0 0 216px;display:flex;align-items:center;gap:10px}
+.word{font-family:"Segoe Script","Brush Script MT","Snell Roundhand",cursive;font-weight:700;font-size:24px;line-height:1;color:var(--cream)}
+.search{flex:1 1 320px;display:flex;justify-content:center}
+.field{display:flex;align-items:center;gap:10px;height:36px;padding:0 12px;background:var(--card2);border:1px solid var(--line2);border-radius:10px}
+.field input{flex:1;min-width:0;background:transparent;border:0;outline:none;font-size:14px}
+.kbd{font-size:11px;color:var(--muted);border:1px solid #323b46;border-radius:5px;padding:1px 6px}
+.pill{height:34px;padding:0 12px;border-radius:999px;border:1px solid var(--line2);background:var(--card2);font-size:13px;display:flex;align-items:center;gap:8px}
+.ib{width:34px;height:34px;border-radius:8px;border:0;background:transparent;color:var(--muted);display:grid;place-items:center}
+.ib:hover,.nav:hover{background:#1c232c;color:var(--text)}
+.body{flex:1;display:flex;flex-wrap:wrap;min-height:0}
+.side{flex:1 1 200px;max-width:232px;background:var(--bar);border-right:1px solid var(--line);display:flex;flex-direction:column;gap:2px;padding:14px 10px}
+.nav{display:flex;align-items:center;gap:12px;height:38px;padding:0 10px;border:0;border-radius:9px;background:transparent;color:var(--soft);font-size:14px;font-weight:500;text-align:left}
+.nav[aria-current=page]{background:var(--sel);color:var(--selText)}
+.nav span{white-space:nowrap}.nav .n{margin-left:auto;font-size:12px;color:var(--faint)}
+.nav[aria-current=page] .n{color:var(--riverText)}
+.sect{margin:12px 10px 6px;font-size:11px;font-weight:600;letter-spacing:.06em;text-transform:uppercase;color:var(--faint)}
+main{flex:999 1 560px;min-width:0}
+.wrap{padding:22px 26px 28px;display:flex;flex-direction:column;gap:18px;max-width:1320px}
+.hero{position:relative;display:flex;flex-wrap:wrap;align-items:center;gap:14px;padding:18px 20px;border-radius:14px;background:var(--card);border:1px solid var(--line);overflow:hidden}
+.hero>*{position:relative}.hero svg.topo{position:absolute;right:-40px;top:-10px;opacity:.5}
+h1{margin:0;font-size:26px;font-weight:700;letter-spacing:-.02em}
+h2{margin:0;font-size:15px;font-weight:600;color:var(--cream)}
+.sub{margin:6px 0 0;color:var(--muted);font-size:13px}
+.btn{height:38px;padding:0 16px;border-radius:10px;border:1px solid var(--line2);background:var(--card);font-size:14px;font-weight:500;display:inline-flex;align-items:center;gap:8px}
+.btn.primary{border:0;background:var(--btn);color:#fff;font-weight:600}
+.btn.sm{height:32px;padding:0 12px;font-size:13px;border-radius:8px}
+.btn.danger{border-color:var(--dangerLine);background:var(--dangerBg);color:var(--danger)}
+.grid2{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px}
+.grid3{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:12px}
+@media (max-width:900px){.grid2,.grid3{grid-template-columns:minmax(0,1fr)}.brand{flex-basis:auto}}
+.card{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:14px 16px}
+.kv{display:flex;justify-content:space-between;gap:12px;font-size:13px;padding:2px 0}.kv span:first-child{color:var(--muted)}
+.kv span:last-child{text-align:right;overflow-wrap:anywhere}
+.tools{display:flex;flex-wrap:wrap;align-items:center;gap:14px}
+.switch{display:flex;align-items:center;gap:10px;height:34px;padding:0 4px;border:0;background:transparent;color:var(--soft);font-size:13px}
+.switch .tr{width:34px;height:20px;border-radius:999px;background:#2a323d;position:relative;transition:background .15s}
+.switch .th{position:absolute;top:2px;left:2px;width:16px;height:16px;border-radius:50%;background:#fff;transition:left .15s}
+.switch[aria-checked=true] .tr{background:var(--btn)}.switch[aria-checked=true] .th{left:16px}
+.bulk{margin-left:auto;display:flex;align-items:center;gap:8px;padding:4px 4px 4px 12px;border-radius:10px;background:var(--dangerBg);border:1px solid var(--dangerLine);color:var(--selText);font-size:13px}
+.tbl{background:var(--card);border:1px solid var(--line);border-radius:14px;overflow-x:auto}
+table.t{width:100%;border-collapse:separate;border-spacing:0;overflow:clip}
+.t th{font-weight:500;text-align:left;font-size:12px;color:var(--muted);padding:10px 12px;border-bottom:1px solid var(--line2);white-space:nowrap}
+.t td,.t tbody th{padding:9px 10px;border-bottom:1px solid var(--row);font-size:13px;vertical-align:middle;text-align:left;font-weight:400;color:var(--text)}
+.t tbody tr:last-child td,.t tbody tr:last-child th{border-bottom:0}
+.t tbody tr:hover td,.t tbody tr:hover th{background:#161c24}
+.mono{font-family:var(--mono);font-size:12px}
+.tile{position:relative;flex:0 0 30px;height:30px;border-radius:8px;display:grid;place-items:center;background:#1a2029;color:#7d8792}
+.tile.on{background:#2a1517;color:var(--riverText)}
+.dot{position:absolute;right:-2px;bottom:-2px;width:9px;height:9px}
+.dot i{position:absolute;inset:0;border-radius:50%;background:var(--ok)}
+.dot i:last-child{box-shadow:0 0 0 2px var(--card)}
+@keyframes ping{from{transform:scale(1);opacity:.55}to{transform:scale(2.6);opacity:0}}
+.ping{animation:ping 1.8s ease-out infinite}
+@media (prefers-reduced-motion:reduce){.ping{animation:none;opacity:0}.hcard:hover{transform:none!important}.switch .tr,.switch .th{transition:none}}
+.name{color:var(--text);font-weight:600;text-decoration:none;font-size:14px;background:none;border:0;padding:0;text-align:left}
+.name:hover{color:var(--selText)}
+.chip{display:inline-flex;align-items:center;gap:6px;padding:3px 10px;border-radius:999px;font-size:12px;font-weight:500;background:#1f262f;color:#b4bcc4}
+.chip::before{content:"";width:6px;height:6px;border-radius:50%;background:currentColor}
+.chip.on{background:var(--okBg);color:var(--ok)}.chip.warn{background:#2b2312;color:var(--warn)}.chip.bad{background:var(--dangerBg);color:var(--riverText)}
+.bar{height:3px;margin-top:6px;background:var(--line);border-radius:2px;overflow:hidden}.bar i{display:block;height:100%;background:var(--river)}
+.acts{display:flex;gap:2px}.acts .ib{width:30px;height:30px;border-radius:7px;color:var(--soft)}
+.tabs{display:flex;gap:2px;border-bottom:1px solid var(--line);overflow-x:auto}
+.tab{height:40px;padding:0 14px;border:0;background:transparent;color:var(--muted);font-size:14px;font-weight:500;white-space:nowrap;box-shadow:inset 0 -2px 0 transparent}
+.tab[aria-selected=true]{color:var(--text);box-shadow:inset 0 -2px 0 var(--river)}
+.console{background:#0a0c0f;border:1px solid var(--line);border-radius:12px;overflow:hidden}
+.console .hd{display:flex;align-items:center;gap:10px;padding:8px 12px;border-bottom:1px solid #1a2028;font-size:12px;color:var(--muted)}
+.console pre{margin:0;padding:12px 16px;font-family:var(--mono);font-size:12px;line-height:1.75;color:var(--soft);white-space:pre-wrap;overflow-wrap:anywhere;max-height:56vh;overflow:auto}
+.console .in{display:flex;align-items:center;gap:8px;padding:8px 12px;border-top:1px solid #1a2028;font-family:var(--mono);font-size:13px}
+.console .in input{flex:1;background:transparent;border:0;outline:none;font-family:var(--mono);font-size:13px}
+.prompt{color:var(--riverText)}
+.hcard{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:16px;display:flex;flex-direction:column;gap:10px;transition:border-color .15s,transform .15s}
+.hcard:hover{border-color:#3a4552;transform:translateY(-2px)}
+.letter{flex:0 0 40px;height:40px;border-radius:11px;color:#0d1014;display:grid;place-items:center;font-weight:700;font-size:16px}
+.foot{display:flex;flex-wrap:wrap;align-items:center;gap:18px;min-height:32px;padding:0 16px;background:var(--bar);border-top:1px solid var(--line);font-size:12px;color:var(--muted)}
+.drawer{background:#0a0c0f;border-top:1px solid var(--line)}
+.empty{padding:36px 20px;text-align:center;color:var(--muted)}
+.empty b{display:block;color:var(--text);font-size:15px;margin-bottom:6px}
+.modal{position:fixed;inset:0;background:rgba(5,7,10,.66);display:grid;place-items:center;padding:16px;z-index:20}
+.dlg{width:100%;max-width:520px;background:var(--card);border:1px solid var(--line2);border-radius:16px;padding:20px;display:flex;flex-direction:column;gap:14px;max-height:90vh;overflow:auto}
+.dlg label{display:flex;flex-direction:column;gap:6px;font-size:13px;color:var(--soft)}
+.dlg input,.dlg textarea,.dlg select,.inp{height:36px;padding:0 10px;background:var(--card2);border:1px solid var(--line2);border-radius:9px;outline:none}
+.dlg textarea,textarea.inp{height:auto;min-height:180px;padding:10px;font-family:var(--mono);font-size:12px;line-height:1.6}
+.hint{font-size:12px;color:var(--muted)}
+.toasts{position:fixed;right:16px;bottom:44px;display:flex;flex-direction:column;gap:8px;z-index:30;max-width:420px}
+.toast{background:#18202a;border:1px solid var(--line2);border-radius:12px;padding:10px 14px;font-size:13px;box-shadow:0 8px 24px rgba(0,0,0,.35)}
+.toast.bad{border-color:var(--dangerLine);background:var(--dangerBg)}
+.toast pre{margin:6px 0 0;font-family:var(--mono);font-size:11px;color:var(--soft);white-space:pre-wrap;max-height:160px;overflow:auto}
+.login{min-height:100%;display:grid;place-items:center;padding:16px}
+.files div{display:flex;align-items:center;gap:10px;padding:7px 16px;font-family:var(--mono);font-size:13px}
+.files button{background:none;border:0;padding:0;color:var(--text);font-family:var(--mono);font-size:13px;text-align:left}
+.files button:hover{color:var(--selText)}
+.check{display:flex;gap:10px;font-size:13px;line-height:1.45}
+</style>
+</head>
+<body>
+<div id="root"></div>
+<script>
+'use strict';
+/* Lochs Desktop: the dashboard UI. Talks only to its own origin, with the
+ * token from the URL fragment (#token=...) or the login form. */
+(function () {
+var TOKEN_KEY = 'lochs.token';
+var S = {
+  screen: 'containers', sel: null, tab: 'logs', q: '', runningOnly: false, charts: true,
+  picked: {}, containers: [], images: [], volumes: [], hub: [], machine: null,
+  stats: {}, agg: { cpu: [], mem: [] }, lastMachine: null, engineUp: true,
+  logs: [], exec: [], execBusy: false, files: { path: '/', rows: [], busy: false, err: '' },
+  term: { open: false, target: '', lines: [], busy: false }, builds: [], modal: null, toasts: [],
+  needLogin: false, loaded: false
+};
+var root = document.getElementById('root');
+
+/* ---------- helpers ---------- */
+function esc(v) {
+  return String(v == null ? '' : v).replace(/[&<>"']/g, function (c) {
+    return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c];
+  });
+}
+function bytes(n) {
+  if (!(n > 0)) return '0 B';
+  var u = ['B', 'KB', 'MB', 'GB', 'TB'], i = 0;
+  while (n >= 1024 && i < u.length - 1) { n /= 1024; i++; }
+  return (n >= 100 || i === 0 ? Math.round(n) : n.toFixed(1)) + ' ' + u[i];
+}
+function ago(t) {
+  if (!t) return '–';
+  var s = Math.max(0, Math.floor(Date.now() / 1000 - t));
+  if (s < 60) return 'just now';
+  if (s < 3600) return Math.floor(s / 60) + ' min ago';
+  if (s < 86400) return Math.floor(s / 3600) + (s < 7200 ? ' hour ago' : ' hours ago');
+  var d = Math.floor(s / 86400);
+  return d === 1 ? 'yesterday' : d + ' days ago';
+}
+function token() { try { return sessionStorage.getItem(TOKEN_KEY) || localStorage.getItem(TOKEN_KEY) || ''; } catch (e) { return ''; } }
+function setToken(t, remember) {
+  try { sessionStorage.setItem(TOKEN_KEY, t); if (remember) localStorage.setItem(TOKEN_KEY, t); } catch (e) {}
+}
+(function takeFragment() {
+  var m = /(?:^#|&)token=([0-9a-fA-F]{16,128})/.exec(location.hash);
+  if (m) { setToken(m[1], false); history.replaceState(null, '', location.pathname + location.search); }
+})();
+
+function api(path, opts) {
+  opts = opts || {};
+  var headers = { 'Authorization': 'Bearer ' + token() };
+  if (opts.body) headers['Content-Type'] = 'application/json';
+  return fetch(path, { method: opts.method || 'GET', headers: headers, body: opts.body ? JSON.stringify(opts.body) : undefined, cache: 'no-store' })
+    .then(function (r) {
+      if (r.status === 401) { S.needLogin = true; render(); throw new Error('unauthorized'); }
+      return r.json().catch(function () { return {}; }).then(function (j) {
+        if (!r.ok && j && j.ok !== true) throw new Error(j.error || ('HTTP ' + r.status));
+        return j;
+      });
+    });
+}
+function toast(msg, bad, out) {
+  var t = { id: Math.random(), msg: msg, bad: !!bad, out: out || '' };
+  S.toasts.push(t);
+  renderToasts();
+  setTimeout(function () { S.toasts = S.toasts.filter(function (x) { return x !== t; }); renderToasts(); }, bad ? 9000 : 4500);
+}
+
+/* ---------- icons ---------- */
+var IC = {
+  containers: 'M21 8l-9-5-9 5 9 5 9-5zM3 8v8l9 5 9-5V8M12 13v8',
+  images: 'M12 3l9 5-9 5-9-5 9-5zM3 13l9 5 9-5M3 17l9 5 9-5',
+  volumes: 'M4 6c0-1.7 3.6-3 8-3s8 1.3 8 3-3.6 3-8 3-8-1.3-8-3zM4 6v12c0 1.7 3.6 3 8 3s8-1.3 8-3V6M4 12c0 1.7 3.6 3 8 3s8-1.3 8-3',
+  builds: 'M14 6l4-3 3 3-3 4M17 7L5 19l-2-2L15 5M8 13l3 3',
+  hub: 'M3 20l6-9 4 5 3-4 5 8zM3 20h18',
+  machine: 'M4 5h16v10H4zM8 19h8M12 15v4',
+  jail: 'M5 4h14v16H5zM9 4v16M15 4v16M5 12h14',
+  search: 'M11 4a7 7 0 1 0 0 14 7 7 0 0 0 0-14zM20 20l-3.5-3.5',
+  stop: 'M7 6h4v12H7zM13 6h4v12h-4z', play: 'M8 5v14l11-7z',
+  term: 'M5 8l4 4-4 4M12 17h7', trash: 'M4 7h16M10 11v6M14 11v6M6 7l1 13h10l1-13M9 7V4h6v3',
+  back: 'M15 6l-6 6 6 6', plus: 'M12 5v14M5 12h14', ext: 'M14 4h6v6M20 4l-9 9M18 14v6H4V6h6',
+  check: 'M5 12l5 5L19 7', x: 'M6 6l12 12M18 6L6 18', dir: 'M3 7h6l2 2h10v9H3z', file: 'M6 3h8l4 4v14H6zM14 3v4h4',
+  gear: 'M12 9a3 3 0 1 0 0 6 3 3 0 0 0 0-6zM12 2v3M12 19v3M4.9 4.9l2.1 2.1M17 17l2.1 2.1M2 12h3M19 12h3M4.9 19.1L7 17M17 7l2.1-2.1',
+  restart: 'M20 11a8 8 0 1 0-2.3 5.7M20 4v7h-7'
+};
+function ic(name, size, fill) {
+  size = size || 18;
+  return '<svg width="' + size + '" height="' + size + '" viewBox="0 0 24 24" fill="' + (fill ? 'currentColor' : 'none') +
+    '" stroke="' + (fill ? 'none' : 'currentColor') + '" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="' + IC[name] + '"></path></svg>';
+}
+var MARK = '<svg width="40" height="26" viewBox="0 0 40 26" aria-hidden="true"><path d="M1 16 L10 4 L15 10 L20 6 L28 1 L39 16 Z" fill="#2c3440"/><path d="M10 4 L13 9 L10 11 Z M28 1 L31 7 L27 9 Z" fill="#3c4655"/><path d="M4 18 C12 15.5 15 21 22 18.5 C26 17 29 19.5 35 18" fill="none" stroke="#ff5a5f" stroke-width="3" stroke-linecap="round"/><path d="M9 23 C14 21.5 19 24 27 22" fill="none" stroke="#ff5a5f" stroke-width="2.2" stroke-linecap="round" opacity=".65"/></svg>';
+var TOPO = '<svg class="topo" width="520" height="120" viewBox="0 0 520 120" aria-hidden="true"><path d="M20 100 C90 40 160 120 240 70 S380 10 500 60" fill="none" stroke="#2a3441" stroke-width="1.5"/><path d="M40 112 C110 60 180 128 260 84 S390 30 510 78" fill="none" stroke="#2a3441" stroke-width="1.5"/><path d="M70 120 C130 84 200 130 280 98 S400 52 520 96" fill="none" stroke="#3a2428" stroke-width="1.5"/><path d="M0 88 C80 22 150 104 220 56 S360 -6 490 42" fill="none" stroke="#232c37" stroke-width="1.5"/></svg>';
+
+function spark(values, color, h) {
+  h = h || 56;
+  var w = 300, n = values.length;
+  if (n < 2) return '<svg width="100%" height="' + h + '" viewBox="0 0 300 56" preserveAspectRatio="none" aria-hidden="true"></svg>';
+  var max = Math.max.apply(null, values.concat([1e-9])) * 1.6;
+  var pts = values.map(function (v, i) { return [(i / (n - 1)) * w, 54 - (v / max) * 50]; });
+  var line = 'M' + pts.map(function (p) { return p[0].toFixed(1) + ' ' + p[1].toFixed(1); }).join(' L');
+  return '<svg width="100%" height="' + h + '" viewBox="0 0 300 56" preserveAspectRatio="none" aria-hidden="true" style="display:block;margin-top:10px">' +
+    '<path d="' + line + ' L300 56 L0 56 Z" fill="' + color + '" opacity=".13"/><path d="' + line + '" fill="none" stroke="' + color + '" stroke-width="1.8" vector-effect="non-scaling-stroke"/></svg>';
+}
+function push(arr, v, max) { arr.push(v); while (arr.length > (max || 60)) arr.shift(); }
+
+/* ---------- data ---------- */
+function running(c) { return c.state === 'running'; }
+function byName(n) { for (var i = 0; i < S.containers.length; i++) if (S.containers[i].name === n) return S.containers[i]; return null; }
+
+function refresh() {
+  if (S.needLogin) return Promise.resolve();
+  return Promise.all([api('/api/containers'), api('/api/machine')]).then(function (r) {
+    S.engineUp = true;
+    S.containers = r[0].containers || [];
+    var m = r[1], prev = S.lastMachine;
+    if (prev && m.containers_cpu_usec >= 0 && prev.containers_cpu_usec >= 0 && m.time > prev.time) {
+      push(S.agg.cpu, Math.max(0, (m.containers_cpu_usec - prev.containers_cpu_usec) / ((m.time - prev.time) * 1e6) * 100));
+    }
+    if (m.containers_memory >= 0) push(S.agg.mem, m.containers_memory);
+    S.machine = m; S.lastMachine = m; S.loaded = true;
+    var now = Date.now();
+    return Promise.all(S.containers.filter(running).map(function (c) {
+      return api('/api/stats/' + encodeURIComponent(c.name)).then(function (st) {
+        var o = S.stats[c.name] || (S.stats[c.name] = { cpuHist: [], memHist: [] });
+        if (o.t && st.cpu_usage_usec >= o.usec) o.cpu = (st.cpu_usage_usec - o.usec) / ((now - o.t) * 1000) * 100;
+        o.t = now; o.usec = st.cpu_usage_usec; o.mem = st.memory_bytes; o.memMax = st.memory_limit_bytes;
+        o.pids = st.pids; o.pidsMax = st.pids_limit;
+        if (o.cpu != null) push(o.cpuHist, o.cpu);
+        push(o.memHist, o.mem);
+      }).catch(function () {});
+    }));
+  }).then(function () { render(); }).catch(function (e) {
+    if (String(e.message) !== 'unauthorized') { S.engineUp = false; render(); }
+  });
+}
+function loadImages() { return api('/api/images').then(function (j) { S.images = j.images || []; render(); }).catch(function () {}); }
+function loadVolumes() { return api('/api/volumes').then(function (j) { S.volumes = j.volumes || []; render(); }).catch(function () {}); }
+function loadHub() { return api('/api/hub').then(function (j) { S.hub = j.images || []; render(); }).catch(function () {}); }
+function loadLogs() {
+  if (!S.sel) return;
+  api('/api/logs/' + encodeURIComponent(S.sel)).then(function (j) { S.logs = j.lines || []; render(); }).catch(function () {});
+}
+
+function action(name, act) {
+  var c = byName(name);
+  toast((act === 'rm' ? 'Deleting ' : act === 'stop' ? 'Stopping ' : act === 'restart' ? 'Restarting ' : 'Starting ') + name + '…');
+  return api('/api/containers/' + encodeURIComponent(name) + '/' + act, { method: 'POST', body: {} }).then(function (j) {
+    if (j.ok === false) toast('Could not ' + act + ' ' + name, true, j.output || j.error);
+    else toast((act === 'rm' ? 'Deleted ' : act === 'stop' ? 'Stopped ' : act === 'restart' ? 'Restarted ' : 'Started ') + name);
+    if (act === 'rm' && S.sel === name) S.sel = null;
+    return refresh();
+  }).catch(function (e) { toast('Could not ' + act + ' ' + name, true, e.message); });
+}
+function exec(name, cmd) {
+  return api('/api/containers/' + encodeURIComponent(name) + '/exec', { method: 'POST', body: { cmd: cmd } });
+}
+
+/* ---------- views ---------- */
+function topbar() {
+  var m = S.machine;
+  return '<header class="top"><div class="brand">' + MARK + '<span class="word">Lochs</span></div>' +
+    '<div class="search"><div class="field" style="width:100%;max-width:560px">' + ic('search', 16) +
+    '<label for="q" class="sr">Search</label><input id="q" data-input="q" value="' + esc(S.q) + '" placeholder="Search containers, images and volumes" autocomplete="off"><span class="kbd">Ctrl K</span></div></div>' +
+    '<div style="display:flex;align-items:center;gap:6px"><span class="pill"><span style="position:relative;width:8px;height:8px"><i class="ping" style="position:absolute;inset:0;border-radius:50%;background:' + (S.engineUp ? 'var(--ok)' : 'var(--river)') + '"></i><i style="position:absolute;inset:0;border-radius:50%;background:' + (S.engineUp ? 'var(--ok)' : 'var(--river)') + '"></i></span>' +
+    (m ? esc('lochs · ' + m.backend) : 'lochs') + '</span>' +
+    '<button class="ib" data-go="machine" aria-label="Settings">' + ic('gear') + '</button></div></header>';
+}
+function sidebar() {
+  var run = S.containers.filter(running).length;
+  var items = [['containers', 'Containers', run || ''], ['images', 'Images', S.images.length || ''],
+    ['volumes', 'Volumes', S.volumes.length || ''], ['builds', 'Builds', S.builds.length || ''], null,
+    ['hub', 'Lochs Hub', ''], ['machine', 'Machine', '']];
+  return '<nav class="side" aria-label="Main">' + items.map(function (it) {
+    if (!it) return '<div class="sect">Discover</div>';
+    return '<button class="nav" data-go="' + it[0] + '"' + (S.screen === it[0] ? ' aria-current="page"' : '') + '>' + ic(it[0]) +
+      '<span>' + it[1] + '</span><span class="n">' + esc(it[2]) + '</span></button>';
+  }).join('') +
+    '<div style="margin-top:auto;padding:14px 10px 4px"><svg width="100%" height="44" viewBox="0 0 200 44" preserveAspectRatio="none" aria-hidden="true"><path d="M0 30 L40 8 L62 22 L90 4 L128 26 L150 14 L200 30 L200 44 L0 44 Z" fill="#161c24"/><path d="M0 36 C40 30 60 42 100 36 C140 30 160 40 200 34" fill="none" stroke="#ff5a5f" stroke-width="2" opacity=".8"/></svg>' +
+    '<div class="hint" style="margin-top:8px">FreeBSD 15.0 jails on this PC</div></div></nav>';
+}
+function status(c) {
+  if (running(c)) {
+    if (c.health === 'unhealthy') return '<span class="chip bad">Unhealthy</span>';
+    return '<span class="chip on">Running</span>';
+  }
+  if (c.state === 'created') return '<span class="chip warn">Created</span>';
+  return '<span class="chip">Exited</span>';
+}
+function matches(c) {
+  var q = S.q.trim().toLowerCase();
+  return (!S.runningOnly || running(c)) && (!q || c.name.toLowerCase().indexOf(q) >= 0 || (c.image || '').toLowerCase().indexOf(q) >= 0);
+}
+function cpuText(c) { var s = S.stats[c.name]; return running(c) && s && s.cpu != null ? s.cpu.toFixed(1) + '%' : '–'; }
+function memText(c) {
+  var s = S.stats[c.name];
+  if (!running(c) || !s) return { t: '–', pct: 0 };
+  var max = s.memMax || c.memory_limit || 0;
+  return { t: bytes(s.mem) + (max ? ' / ' + bytes(max) : ''), pct: max ? Math.max(2, Math.min(100, 100 * s.mem / max)) : 0 };
+}
+function portsHtml(c) {
+  if (!c.ports || !c.ports.length) return '<span style="color:var(--faint)">–</span>';
+  return c.ports.map(function (p) {
+    var link = running(c) && p.protocol !== 'udp';
+    var label = p.host + ':' + p.container + (p.protocol && p.protocol !== 'tcp' ? '/' + p.protocol : '');
+    return link ? '<a class="mono" href="http://localhost:' + (+p.host) + '/" target="_blank" rel="noopener noreferrer" style="display:inline-flex;align-items:center;gap:4px">' + esc(label) + ic('ext', 12) + '</a>'
+      : '<span class="mono">' + esc(label) + '</span>';
+  }).join('<br>');
+}
+
+function viewContainers() {
+  var list = S.containers.filter(matches);
+  var picked = Object.keys(S.picked).filter(function (n) { return S.picked[n] && byName(n); });
+  var m = S.machine || {};
+  var cpuNow = S.agg.cpu.length ? S.agg.cpu[S.agg.cpu.length - 1] : 0;
+  var cpuCap = m.cpus ? (m.cpus * 100) : 0;
+  var html = '<div class="hero">' + TOPO + '<div style="flex:1 1 320px"><h1>Containers</h1><p class="sub">FreeBSD jails, each in its own namespaces, uid range and cgroup.</p></div>' +
+    '<button class="btn primary" data-act="run">' + ic('plus', 16) + 'Run a container</button></div>';
+  html += '<div class="grid2"><div class="card"><div style="display:flex;align-items:baseline;gap:8px"><span class="hint">Container CPU usage</span><span style="margin-left:auto;font-size:20px;font-weight:600">' + cpuNow.toFixed(1) + '%</span><span class="hint">/ ' + (cpuCap || '–') + '% (' + (m.cpus || '?') + ' CPUs)</span></div>' +
+    (S.charts ? spark(S.agg.cpu, '#ff5a5f') : '') + '</div>' +
+    '<div class="card"><div style="display:flex;align-items:baseline;gap:8px"><span class="hint">Container memory usage</span><span style="margin-left:auto;font-size:20px;font-weight:600">' + bytes(m.containers_memory) + '</span><span class="hint">/ ' + (m.containers_memory_max > 0 ? bytes(m.containers_memory_max) : 'no cap') + '</span></div>' +
+    (S.charts ? spark(S.agg.mem, '#fdf3df') : '') + '</div></div>';
+  html += '<div class="tools">' +
+    '<button class="switch" role="switch" aria-checked="' + S.runningOnly + '" data-act="runningOnly"><span class="tr"><span class="th"></span></span>Only show running containers</button>' +
+    '<button class="switch" role="switch" aria-checked="' + S.charts + '" data-act="charts"><span class="tr"><span class="th"></span></span>Show charts</button>' +
+    (picked.length ? '<div class="bulk">' + picked.length + ' selected<button class="btn sm" data-act="bulkStop" style="border-color:var(--dangerLine);background:transparent;color:var(--selText)">Stop</button><button class="btn sm primary" data-act="bulkRm">Delete</button></div>' : '') + '</div>';
+  if (!S.containers.length) {
+    html += '<div class="tbl"><div class="empty"><b>No containers yet</b>Run one from an image, or pull one from Lochs Hub.<div style="margin-top:14px"><button class="btn primary" data-act="run">' + ic('plus', 16) + 'Run a container</button></div></div></div>';
+    return html;
+  }
+  html += '<div class="tbl"><table class="t" style="min-width:740px"><thead><tr><th scope="col" style="width:4%"><span class="sr">Select</span></th><th scope="col" style="width:20%">Name</th><th scope="col" style="width:15%">Image</th><th scope="col" style="width:12%">Port(s)</th><th scope="col" style="width:8%">CPU (%)</th><th scope="col" style="width:17%">Memory</th><th scope="col" style="width:11%">Last started</th><th scope="col" style="width:13%">Actions</th></tr></thead><tbody>';
+  if (!list.length) html += '<tr><td colspan="8"><div class="empty">No containers match.</div></td></tr>';
+  list.forEach(function (c) {
+    var on = running(c), mm = memText(c);
+    html += '<tr><td><input type="checkbox" data-pick="' + esc(c.name) + '"' + (S.picked[c.name] ? ' checked' : '') + ' aria-label="Select ' + esc(c.name) + '" style="width:16px;height:16px;accent-color:#e5383d"></td>' +
+      '<th scope="row"><div style="display:flex;align-items:center;gap:10px"><span class="tile' + (on ? ' on' : '') + '">' + ic('jail') + (on ? '<span class="dot"><i class="ping"></i><i></i></span>' : '') + '</span>' +
+      '<div style="min-width:0"><button class="name" data-open="' + esc(c.name) + '">' + esc(c.name) + '</button><div class="hint" style="margin-top:2px">' + status(c) + '</div></div></div></th>' +
+      '<td class="mono" style="color:var(--soft)">' + esc(c.image) + '</td><td>' + portsHtml(c) + '</td>' +
+      '<td>' + cpuText(c) + '</td><td>' + esc(mm.t) + (mm.pct ? '<div class="bar"><i style="width:' + mm.pct.toFixed(1) + '%"></i></div>' : '') + '</td>' +
+      '<td style="color:var(--soft)">' + (on ? ago(c.started_at) : '–') + '</td>' +
+      '<td><div class="acts"><button class="ib" data-act="' + (on ? 'stop' : 'start') + '" data-name="' + esc(c.name) + '" aria-label="' + (on ? 'Stop ' : 'Start ') + esc(c.name) + '">' + ic(on ? 'stop' : 'play', 15, true) + '</button>' +
+      '<button class="ib" data-act="shell" data-name="' + esc(c.name) + '" aria-label="Open a shell in ' + esc(c.name) + '"' + (on ? '' : ' disabled') + '>' + ic('term', 15) + '</button>' +
+      '<button class="ib" data-act="rm" data-name="' + esc(c.name) + '" aria-label="Delete ' + esc(c.name) + '">' + ic('trash', 15) + '</button></div></td></tr>';
+  });
+  return html + '</tbody></table></div>';
+}
+
+function viewDetail() {
+  var c = byName(S.sel);
+  if (!c) { S.sel = null; return viewContainers(); }
+  var on = running(c), s = S.stats[c.name] || { cpuHist: [], memHist: [] };
+  var html = '<div style="display:flex;flex-wrap:wrap;align-items:center;gap:14px"><button class="ib" data-act="back" aria-label="Back to containers" style="border:1px solid var(--line2);background:var(--card)">' + ic('back', 16) + '</button>' +
+    '<span class="tile' + (on ? ' on' : '') + '" style="flex-basis:44px;height:44px;border-radius:12px">' + ic('jail', 24) + '</span>' +
+    '<div style="flex:1 1 300px;min-width:0"><div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap"><h1 style="font-size:24px">' + esc(c.name) + '</h1>' + status(c) + '</div>' +
+    '<div class="hint" style="margin-top:4px"><span class="mono">' + esc(c.image) + '</span>' + (c.ip4_addr ? ' · ' + esc(c.ip4_addr) : '') + (on && c.started_at ? ' · started ' + ago(c.started_at) : '') + '</div></div>' +
+    '<div style="display:flex;gap:6px"><button class="btn sm" data-act="' + (on ? 'stop' : 'start') + '" data-name="' + esc(c.name) + '">' + ic(on ? 'stop' : 'play', 14, true) + (on ? 'Stop' : 'Start') + '</button>' +
+    '<button class="btn sm" data-act="restart" data-name="' + esc(c.name) + '"' + (on ? '' : ' disabled') + '>' + ic('restart', 14) + 'Restart</button>' +
+    '<button class="btn sm danger" data-act="rm" data-name="' + esc(c.name) + '">Delete</button></div></div>';
+  html += '<div class="tabs" role="tablist" aria-label="Container views">' + [['logs', 'Logs'], ['exec', 'Exec'], ['inspect', 'Inspect'], ['files', 'Files'], ['stats', 'Stats']].map(function (t) {
+    return '<button class="tab" role="tab" data-tab="' + t[0] + '" aria-selected="' + (S.tab === t[0]) + '">' + t[1] + '</button>';
+  }).join('') + '</div>';
+  if (S.tab === 'logs') {
+    html += '<div class="console"><div class="hd"><span style="width:7px;height:7px;border-radius:50%;background:' + (on ? 'var(--ok)' : 'var(--faint)') + '"></span>' + (on ? 'Following output' : 'Output from the last run') +
+      '<a href="/api/logs/' + encodeURIComponent(c.name) + '/download" data-act="download" data-name="' + esc(c.name) + '" style="margin-left:auto">Download</a></div><pre>' +
+      (S.logs.length ? S.logs.map(esc).join('\n') : '<span style="color:var(--faint)">No output yet. Logs show what the container’s CMD prints.</span>') + '</pre></div>';
+  } else if (S.tab === 'exec') {
+    html += '<div class="console"><div class="hd">/bin/sh in ' + esc(c.name) + ', as container root. Each command runs on its own.</div><pre id="execOut">' +
+      (S.exec.length ? S.exec.map(function (e) { return '<span class="prompt">root@' + esc(c.name) + ':/ #</span> ' + esc(e.cmd) + '\n' + esc(e.out) + (e.bad ? '' : ''); }).join('\n') : '<span style="color:var(--faint)">Try uname -a, ps ax or ls -la /etc</span>') +
+      (S.execBusy ? '\n<span style="color:var(--faint)">running…</span>' : '') + '</pre>' +
+      '<form class="in" data-form="exec"><span class="prompt">root@' + esc(c.name) + ':/ #</span><label for="execIn" class="sr">Command</label><input id="execIn" autocomplete="off" spellcheck="false"' + (on ? '' : ' disabled placeholder="Start the container to run commands"') + '></form></div>';
+  } else if (S.tab === 'inspect') {
+    var lim = function (v, unit) { return v > 0 ? v + unit : 'default'; };
+    var cards = [
+      ['Container', [['Image', c.image], ['State', c.state + (c.pid ? ' (pid ' + c.pid + ')' : '')], ['Jail ID', c.jid > 0 ? c.jid : '–'], ['Created', ago(c.created_at)], ['Command', c.cmd || '–'], ['Storage', c.storage_backend]]],
+      ['Network', [['Address', c.ip4_addr || '–'], ['Network', c.network || 'own namespace'], ['Ports', (c.ports || []).map(function (p) { return p.host + '→' + p.container + '/' + (p.protocol || 'tcp'); }).join(', ') || 'none']]],
+      ['Limits', [['Memory', c.memory_limit > 0 ? bytes(c.memory_limit) : 'default (half the RAM)'], ['CPU', c.cpus_millicores > 0 ? (c.cpus_millicores / 1000) + ' CPUs' : 'shared by weight'], ['Processes', lim(c.pids_limit, '') === 'default' ? 'default (4096)' : c.pids_limit]]],
+      ['Health', [['Status', c.health || 'none'], ['Check', c.health_cmd || '–'], ['Failures in a row', c.health_failures || 0]]],
+      ['Mounts', (c.volumes || []).length ? c.volumes.map(function (v) { return [v.container, v.host + (v.readonly ? ' (ro)' : '')]; }) : [['none', '–']]],
+      ['Environment', (c.env || []).length ? c.env.map(function (e) { return [e.key, e.value]; }) : [['none', '–']]]
+    ];
+    html += '<div class="grid2">' + cards.map(function (cd) {
+      return '<div class="card" style="display:flex;flex-direction:column;gap:6px"><h2 style="font-size:13px;margin-bottom:4px">' + cd[0] + '</h2>' + cd[1].map(function (r) {
+        return '<div class="kv"><span>' + esc(r[0]) + '</span><span class="mono">' + esc(r[1]) + '</span></div>';
+      }).join('') + '</div>';
+    }).join('') + '</div>';
+  } else if (S.tab === 'files') {
+    var parts = S.files.path.split('/').filter(Boolean), acc = '';
+    html += '<div class="card" style="padding:0"><div style="display:flex;flex-wrap:wrap;align-items:center;gap:6px;padding:10px 16px;border-bottom:1px solid var(--line)" class="mono"><button class="name mono" data-dir="/">/</button>' +
+      parts.map(function (p) { acc += '/' + p; return '<button class="name mono" data-dir="' + esc(acc) + '">' + esc(p) + '</button><span style="color:var(--faint)">/</span>'; }).join('') + '</div><div class="files" style="padding:6px 0">';
+    if (!on) html += '<div class="empty" style="display:block">Start the container to browse its files.</div>';
+    else if (S.files.busy) html += '<div style="color:var(--faint)">Reading…</div>';
+    else if (S.files.err) html += '<div style="color:var(--riverText)">' + esc(S.files.err) + '</div>';
+    else html += S.files.rows.map(function (r) {
+      return '<div>' + ic(r.dir ? 'dir' : 'file', 15) + (r.dir ? '<button data-dir="' + esc(r.full) + '">' + esc(r.name) + '/</button>' : '<span style="color:var(--soft)">' + esc(r.name) + '</span>') +
+        '<span style="margin-left:auto;color:var(--muted);font-size:12px">' + esc(r.meta) + '</span></div>';
+    }).join('') || '<div style="color:var(--faint)">Empty directory</div>';
+    html += '</div></div>';
+  } else {
+    var mm = memText(c);
+    html += '<div class="grid2"><div class="card"><div class="kv"><span>CPU, last ' + Math.max(1, Math.round(s.cpuHist.length * 3 / 60)) + ' min</span><span>' + cpuText(c) + '</span></div>' + spark(s.cpuHist, '#ff5a5f', 120) + '</div>' +
+      '<div class="card" style="display:flex;flex-direction:column;gap:12px"><div class="kv"><span>Memory</span><span>' + esc(mm.t) + '</span></div>' +
+      '<div class="bar" style="height:8px;border-radius:4px"><i style="width:' + mm.pct.toFixed(1) + '%"></i></div>' + spark(s.memHist, '#fdf3df', 60) +
+      '<div class="kv"><span>Processes</span><span>' + (on && s.pids != null ? s.pids + (s.pidsMax ? ' of ' + s.pidsMax : '') : '–') + '</span></div></div></div>';
+  }
+  return html;
+}
+
+function viewImages() {
+  var used = function (im) {
+    var ref = im.repository + ':' + im.tag;
+    return S.containers.filter(function (c) { return c.image === ref || c.image === im.repository && im.tag === 'latest'; }).map(function (c) { return c.name; });
+  };
+  var q = S.q.trim().toLowerCase();
+  var list = S.images.filter(function (im) { return !q || (im.repository + ':' + im.tag).toLowerCase().indexOf(q) >= 0; });
+  var total = S.images.reduce(function (a, im) { return a + (im.size || 0); }, 0);
+  var html = '<div class="tools" style="align-items:flex-end"><div style="flex:1 1 300px"><h1>Images</h1><p class="sub">' + S.images.length + ' images · ' + bytes(total) + ' on disk</p></div>' +
+    '<form data-form="pull" style="display:flex;gap:8px"><label for="pullIn" class="sr">Image to pull</label><input id="pullIn" class="inp" placeholder="nginx:1.26" style="width:200px"><button class="btn">Pull</button></form>' +
+    '<button class="btn primary" data-go="builds">Build from Lochfile</button></div>';
+  if (!S.images.length) return html + '<div class="tbl"><div class="empty"><b>No images</b>Pull one above, or find one in Lochs Hub.</div></div>';
+  html += '<div class="tbl"><table class="t" style="min-width:760px"><thead><tr><th scope="col" style="width:28%">Name</th><th scope="col" style="width:11%">Tag</th><th scope="col" style="width:16%">Image ID</th><th scope="col" style="width:13%">Created</th><th scope="col" style="width:11%">Size</th><th scope="col" style="width:13%">In use by</th><th scope="col" style="width:8%">Actions</th></tr></thead><tbody>';
+  list.forEach(function (im) {
+    var u = used(im), ref = im.repository + ':' + im.tag;
+    html += '<tr><th scope="row" style="font-weight:600">' + esc(im.repository) + '</th><td>' + esc(im.tag) + '</td><td class="mono">' + esc((im.id || '').slice(0, 12)) + '</td><td>' + ago(im.created || im.pulled) + '</td><td>' + bytes(im.size) + '</td>' +
+      '<td>' + (u.length ? esc(u.join(', ')) : '<span style="color:var(--faint)">–</span>') + '</td>' +
+      '<td><div class="acts"><button class="ib" data-act="run" data-image="' + esc(ref) + '" aria-label="Run ' + esc(ref) + '">' + ic('play', 15, true) + '</button>' +
+      '<button class="ib" data-act="rmi" data-image="' + esc(ref) + '" aria-label="Delete ' + esc(ref) + '">' + ic('trash', 15) + '</button></div></td></tr>';
+  });
+  return html + '</tbody></table></div>';
+}
+function viewVolumes() {
+  var html = '<div class="tools" style="align-items:flex-end"><div style="flex:1 1 300px"><h1>Volumes</h1><p class="sub">Named volumes are mapped into each container’s own uid range, so containers sharing one each see it as theirs.</p></div>' +
+    '<form data-form="volume" style="display:flex;gap:8px"><label for="volIn" class="sr">Volume name</label><input id="volIn" class="inp" placeholder="data" style="width:180px"><button class="btn">Create</button></form></div>';
+  if (!S.volumes.length) return html + '<div class="tbl"><div class="empty"><b>No named volumes</b>Create one, then mount it with -v name:/path.</div></div>';
+  html += '<div class="tbl"><table class="t" style="min-width:700px"><thead><tr><th scope="col" style="width:22%">Name</th><th scope="col" style="width:40%">Stored at</th><th scope="col" style="width:14%">Created</th><th scope="col" style="width:14%">Used by</th><th scope="col" style="width:10%">Actions</th></tr></thead><tbody>';
+  S.volumes.forEach(function (v) {
+    var users = S.containers.filter(function (c) { return (c.volumes || []).some(function (m) { return m.host === v.path; }); }).map(function (c) { return c.name; });
+    html += '<tr><th scope="row" style="font-weight:600">' + esc(v.name) + '</th><td class="mono">' + esc(v.zfs_dataset || v.path) + '</td><td>' + ago(v.created_at) + '</td><td>' + (users.length ? esc(users.join(', ')) : '–') + '</td>' +
+      '<td><div class="acts"><button class="ib" data-act="rmvol" data-vol="' + esc(v.name) + '" aria-label="Delete ' + esc(v.name) + '">' + ic('trash', 15) + '</button></div></td></tr>';
+  });
+  return html + '</tbody></table></div>';
+}
+var SAMPLE_LOCHFILE = 'FROM freebsd:15\nRUN pkg install -y nginx\nEXPOSE 80\nCMD ["nginx", "-g", "daemon off;"]\n';
+function viewBuilds() {
+  var html = '<div><h1>Builds</h1><p class="sub">Each build runs in a throwaway container with its own namespaces, network and limits.</p></div>' +
+    '<form class="card" data-form="build" style="display:flex;flex-direction:column;gap:12px"><div class="tools"><label style="display:flex;align-items:center;gap:10px;font-size:13px;color:var(--soft)">Tag<input id="buildTag" class="inp" placeholder="myapp:dev" style="width:220px"></label>' +
+    '<button class="btn primary" style="margin-left:auto"' + (S.building ? ' disabled' : '') + '>' + (S.building ? 'Building…' : 'Build') + '</button></div>' +
+    '<label for="buildFile" class="hint">Lochfile</label><textarea id="buildFile" class="inp" spellcheck="false">' + esc(S.buildText || SAMPLE_LOCHFILE) + '</textarea></form>';
+  S.builds.slice().reverse().forEach(function (b) {
+    html += '<div class="console"><div class="hd"><span class="chip ' + (b.ok ? 'on' : 'bad') + '">' + (b.ok ? 'Succeeded' : 'Failed') + '</span><b style="color:var(--text)">' + esc(b.tag || 'untagged') + '</b>' + ago(b.t) + ' · ' + b.secs + ' s</div><pre>' + esc(b.out) + '</pre></div>';
+  });
+  return html;
+}
+var TILE = ['#7ee2a8', '#8fb8ff', '#ff9b9e', '#f5c26b', '#b9e769', '#c9b6ff', '#7fd6e6', '#f0a6d8'];
+function viewHub() {
+  var seen = {}, list = [];
+  var q = S.q.trim().toLowerCase();
+  S.hub.forEach(function (im) { if (!seen[im.name]) { seen[im.name] = 1; list.push(im); } });
+  list = list.filter(function (im) { return !q || im.name.indexOf(q) >= 0 || (im.description || '').toLowerCase().indexOf(q) >= 0; });
+  var html = '<div class="hero" style="display:block;padding:22px">' +
+    '<svg width="560" height="140" viewBox="0 0 560 140" aria-hidden="true" style="position:absolute;right:-30px;bottom:-20px;opacity:.6"><path d="M0 130 L90 50 L140 90 L210 30 L300 100 L360 60 L460 120 L560 70 L560 140 L0 140 Z" fill="#161d27"/><path d="M60 128 C150 108 210 136 300 118 C380 102 450 126 560 108" fill="none" stroke="#ff5a5f" stroke-width="2.4" opacity=".7"/></svg>' +
+    '<h1>Lochs Hub</h1><p class="sub" style="max-width:520px">Ready-made FreeBSD images, built from Lochfiles on FreeBSD’s own packages.</p></div>';
+  if (!list.length) return html + '<div class="empty">' + (S.hub.length ? 'No images match.' : 'Loading the catalog…') + '</div>';
+  html += '<div class="grid3">' + list.map(function (im, i) {
+    var ref = im.name + ':' + im.tag, tags = S.hub.filter(function (x) { return x.name === im.name; }).map(function (x) { return x.tag; });
+    return '<div class="hcard"><div style="display:flex;align-items:center;gap:12px"><span class="letter" style="background:' + TILE[i % TILE.length] + '">' + esc(im.name.charAt(0).toUpperCase()) + '</span>' +
+      '<div style="min-width:0"><div style="font-weight:600">' + esc(im.name) + '</div><div class="hint">Tags: ' + esc(tags.join(', ')) + ' · ' + esc(im.size_mb) + ' MB</div></div></div>' +
+      '<p style="margin:0;font-size:13px;color:var(--soft)">' + esc(im.description) + '</p>' +
+      '<div style="display:flex;gap:8px;margin-top:auto"><button class="btn sm" data-act="pull" data-image="' + esc(ref) + '">Pull</button><button class="btn sm primary" data-act="run" data-image="' + esc(ref) + '">Run</button></div></div>';
+  }).join('') + '</div>';
+  return html;
+}
+function viewMachine() {
+  var m = S.machine || {}, iso = m.isolation || {};
+  var rows = function (a) { return a.map(function (r) { return '<div class="kv"><span>' + esc(r[0]) + '</span><span>' + esc(r[1]) + '</span></div>'; }).join(''); };
+  var cpuMax = (m.containers_cpu_max || '').split(' ');
+  var cpuCap = cpuMax[0] && cpuMax[0] !== 'max' && m.cpus ? Math.round(100 * (+cpuMax[0] / +cpuMax[1]) / m.cpus) + '% of ' + m.cpus + ' CPUs' : 'all ' + (m.cpus || '') + ' CPUs';
+  var checks = [
+    [iso.user_namespaces, 'Own uid range per container.', 'Container root is an unprivileged user on the host.'],
+    [true, 'PID, mount, UTS, IPC, network and cgroup namespaces.', 'Each container sees only itself.'],
+    [iso.pivot_root, 'pivot_root with a private /proc.', 'The host filesystem is not in the container.'],
+    [iso.seccomp, 'seccomp filter and Docker’s capability set.', 'Host-wide syscalls are refused.'],
+    [iso.unprivileged_tracer, 'Unprivileged tracer.', 'bsdulator runs inside the container, not as host root.'],
+    [iso.cgroups_v2, 'Resource limits on by default.', 'Memory, processes and CPU, per container and in total.'],
+    [iso.idmapped_layers, 'Idmapped image layers.', 'Each container’s files carry its own ids, with no copying.'],
+    [true, 'Paths resolved inside the container.', 'Symlinks cannot reach host files.']
+  ];
+  return '<div><h1>Machine</h1><p class="sub">Where your FreeBSD containers run, and how they are kept apart.</p></div>' +
+    '<div class="grid2"><div class="card" style="display:flex;flex-direction:column;gap:8px"><h2>Engine</h2>' +
+    rows([['Backend', (m.backend || '–') + (m.backend === 'WSL2' ? ' distro “lochs”' : '')], ['Runtime', m.engine || '–'], ['Lochs', m.version || '–'], ['FreeBSD ABI', m.freebsd_abi || '–'], ['Linux kernel', m.kernel || '–']]) + '</div>' +
+    '<div class="card" style="display:flex;flex-direction:column;gap:8px"><h2>Resources</h2>' +
+    rows([['Memory, all containers', bytes(m.containers_memory) + ' of ' + (m.containers_memory_max > 0 ? bytes(m.containers_memory_max) : 'no cap')], ['Host memory', bytes(m.memory_total)],
+      ['CPU, all containers', cpuCap], ['Processes, all containers', m.containers_pids_max > 0 ? Number(m.containers_pids_max).toLocaleString() : 'no cap'],
+      ['Disk', m.disk_total > 0 ? bytes(m.disk_total - m.disk_free) + ' used of ' + bytes(m.disk_total) : '–'], ['Per container, by default', 'half the RAM · 4096 processes']]) + '</div></div>' +
+    '<div class="card"><h2 style="margin-bottom:12px">Isolation</h2><div class="grid2" style="gap:10px 24px">' + checks.map(function (k) {
+      return '<div class="check"><span style="flex:0 0 16px;margin-top:1px;color:' + (k[0] ? 'var(--ok)' : 'var(--warn)') + '">' + ic(k[0] ? 'check' : 'x', 16) + '</span><span><span style="font-weight:500">' + k[1] + '</span> <span style="color:var(--muted)">' + (k[0] ? k[2] : 'Not available on this kernel.') + '</span></span></div>';
+    }).join('') + '</div></div>';
+}
+
+function drawer() {
+  if (!S.term.open) return '';
+  var runningList = S.containers.filter(running);
+  if (!S.term.target && runningList.length) S.term.target = runningList[0].name;
+  return '<section class="drawer" aria-label="Terminal"><div class="console" style="border:0;border-radius:0">' +
+    '<div class="hd"><b style="color:var(--text)">Terminal</b><label for="termSel" class="sr">Container</label><select id="termSel" data-input="termTarget" class="inp" style="height:26px;padding:0 6px">' +
+    (runningList.length ? runningList.map(function (c) { return '<option' + (c.name === S.term.target ? ' selected' : '') + '>' + esc(c.name) + '</option>'; }).join('') : '<option>no running containers</option>') +
+    '</select><span>/bin/sh, as container root</span><button class="ib" data-act="termClose" aria-label="Close terminal" style="margin-left:auto;width:26px;height:26px">' + ic('x', 14) + '</button></div>' +
+    '<pre style="max-height:30vh">' + (S.term.lines.length ? S.term.lines.map(function (l) { return '<span class="prompt">' + esc(l.target) + ' #</span> ' + esc(l.cmd) + '\n' + esc(l.out); }).join('\n') : '<span style="color:var(--faint)">Run a command in a container.</span>') +
+    (S.term.busy ? '\n<span style="color:var(--faint)">running…</span>' : '') + '</pre>' +
+    '<form class="in" data-form="term"><span class="prompt">' + esc(S.term.target || '-') + ' #</span><label for="termIn" class="sr">Command</label><input id="termIn" autocomplete="off" spellcheck="false"' + (runningList.length ? '' : ' disabled') + '></form></div></section>';
+}
+function footer() {
+  var m = S.machine || {};
+  var cpu = S.agg.cpu.length ? S.agg.cpu[S.agg.cpu.length - 1].toFixed(1) + '%' : '–';
+  return '<footer class="foot"><span style="display:flex;align-items:center;gap:8px;color:var(--text)"><span style="width:8px;height:8px;border-radius:50%;background:' + (S.engineUp ? 'var(--ok)' : 'var(--river)') + '"></span>' + (S.engineUp ? 'Engine running' : 'Engine not reachable') + '</span>' +
+    '<span>RAM ' + bytes(m.containers_memory) + '</span><span>CPU ' + cpu + '</span><span>Disk ' + (m.disk_total > 0 ? bytes(m.disk_total - m.disk_free) + ' used' : '–') + '</span>' +
+    '<button class="btn sm" data-act="term" aria-pressed="' + S.term.open + '" style="margin-left:auto;height:24px;font-size:12px;background:' + (S.term.open ? 'var(--sel)' : 'var(--card2)') + '">' + ic('term', 13) + 'Terminal</button>' +
+    '<span>Lochs ' + esc(m.version || '') + '</span></footer>';
+}
+function modal() {
+  var md = S.modal;
+  if (!md) return '';
+  if (md.kind === 'confirm') {
+    return '<div class="modal"><div class="dlg" role="dialog" aria-modal="true" aria-labelledby="dlgT"><h2 id="dlgT" style="font-size:18px">' + esc(md.title) + '</h2><p style="margin:0;color:var(--soft)">' + esc(md.text) + '</p>' +
+      '<div style="display:flex;justify-content:flex-end;gap:8px"><button class="btn" data-act="modalClose">Cancel</button><button class="btn primary" data-act="modalOk">' + esc(md.ok) + '</button></div></div></div>';
+  }
+  var imgs = S.images.map(function (im) { return im.repository + ':' + im.tag; });
+  return '<div class="modal"><form class="dlg" data-form="run" role="dialog" aria-modal="true" aria-labelledby="dlgT"><h2 id="dlgT" style="font-size:18px">Run a container</h2>' +
+    '<label>Image<input name="image" list="imgList" required value="' + esc(md.image || '') + '" placeholder="freebsd:15"></label><datalist id="imgList">' + imgs.map(function (x) { return '<option value="' + esc(x) + '">'; }).join('') + '</datalist>' +
+    '<label>Name<input name="name" required pattern="[A-Za-z0-9][A-Za-z0-9_.-]*" placeholder="web"></label>' +
+    '<label>Ports <span class="hint">host:container, comma-separated</span><input name="ports" placeholder="8080:80"></label>' +
+    '<div class="grid2"><label>Memory limit<input name="memory" placeholder="default: half the RAM"></label><label>CPUs<input name="cpus" placeholder="default: shared"></label></div>' +
+    '<label>Environment <span class="hint">KEY=value, comma-separated</span><input name="env" placeholder="TZ=UTC"></label>' +
+    '<label style="flex-direction:row;align-items:center;gap:8px"><input type="checkbox" name="start" checked style="width:16px;height:16px;accent-color:#e5383d">Start it now</label>' +
+    '<div style="display:flex;justify-content:flex-end;gap:8px"><button type="button" class="btn" data-act="modalClose">Cancel</button><button class="btn primary"' + (md.busy ? ' disabled' : '') + '>' + (md.busy ? 'Creating…' : 'Run') + '</button></div></form></div>';
+}
+function loginView() {
+  return '<div class="login"><form class="dlg" data-form="login" style="max-width:440px"><div style="display:flex;align-items:center;gap:10px">' + MARK + '<span class="word">Lochs</span></div>' +
+    '<h1 style="font-size:20px">Sign in to this engine</h1><p class="sub" style="margin:0">Open the link <span class="mono">lochs dashboard</span> prints, or paste the token from <span class="mono">/var/lib/lochs/dashboard.token</span>.</p>' +
+    '<label>Token<input name="token" required autocomplete="off" spellcheck="false" class="mono"></label>' +
+    '<label style="flex-direction:row;align-items:center;gap:8px"><input type="checkbox" name="remember" style="width:16px;height:16px;accent-color:#e5383d">Remember on this computer</label>' +
+    '<button class="btn primary">Sign in</button></form></div>';
+}
+function renderToasts() {
+  var el = document.getElementById('toasts');
+  if (!el) return;
+  el.innerHTML = S.toasts.map(function (t) { return '<div class="toast' + (t.bad ? ' bad' : '') + '" role="status">' + esc(t.msg) + (t.out ? '<pre>' + esc(t.out) + '</pre>' : '') + '</div>'; }).join('');
+}
+
+function render() {
+  var a = document.activeElement;
+  var typing = a && (a.tagName === 'INPUT' || a.tagName === 'TEXTAREA' || a.tagName === 'SELECT') && a.id;
+  if (S.needLogin) { root.innerHTML = loginView(); return; }
+  /* Never redraw under the person: not while they type, nor with a dialog open */
+  if (!S.forceRender && (S.modal || (typing && root.contains(a) && a.id !== 'q'))) { if (!S.modal) return; renderToasts(); return; }
+  var keep = typing && root.contains(a) ? { id: a.id, start: a.selectionStart, end: a.selectionEnd } : null;
+  var scroll = {};
+  ['execOut'].forEach(function (id) { var e = document.getElementById(id); if (e) scroll[id] = e.scrollTop; });
+  var view = S.screen === 'containers' ? (S.sel ? viewDetail() : viewContainers()) : S.screen === 'images' ? viewImages() : S.screen === 'volumes' ? viewVolumes() :
+    S.screen === 'builds' ? viewBuilds() : S.screen === 'hub' ? viewHub() : viewMachine();
+  root.innerHTML = '<div class="app">' + topbar() + '<div class="body">' + sidebar() + '<main id="main"><div class="wrap">' + view + '</div></main></div>' + drawer() + footer() + '</div>' + modal() + '<div class="toasts" id="toasts"></div>';
+  renderToasts();
+  if (keep) { var e = document.getElementById(keep.id); if (e) { e.focus(); try { e.setSelectionRange(keep.start, keep.end); } catch (x) {} } }
+  var eo = document.getElementById('execOut'); if (eo) eo.scrollTop = eo.scrollHeight;
+  S.forceRender = false;
+}
+
+/* ---------- events ---------- */
+function go(screen) {
+  S.screen = screen; S.sel = null;
+  if (screen === 'images') loadImages();
+  if (screen === 'volumes') loadVolumes();
+  if (screen === 'hub') loadHub();
+  S.forceRender = true; render();
+}
+function openContainer(name) {
+  S.screen = 'containers'; S.sel = name; S.tab = 'logs'; S.logs = []; S.exec = []; S.files = { path: '/', rows: [], busy: false, err: '' };
+  S.forceRender = true; render(); loadLogs();
+}
+function setTab(t) {
+  S.tab = t; S.forceRender = true; render();
+  if (t === 'logs') loadLogs();
+  if (t === 'files') listDir(S.files.path);
+  if (t === 'exec') { var e = document.getElementById('execIn'); if (e) e.focus(); }
+}
+function listDir(path) {
+  var c = byName(S.sel);
+  if (!c || !running(c)) return;
+  S.files = { path: path, rows: [], busy: true, err: '' }; render();
+  var quoted = "'" + path.replace(/'/g, "'\\''") + "'";
+  exec(c.name, 'ls -la ' + quoted).then(function (j) {
+    var rows = [];
+    String(j.output || '').split('\n').forEach(function (line) {
+      var m = /^([dlbcps-])[rwxsStT-]{9}[.+@]?\s+\d+\s+\S+\s+\S+\s+(\d+)\s+\S+\s+\S+\s+\S+\s+(.+)$/.exec(line);
+      if (!m || m[3] === '.' || m[3] === '..') return;
+      var name = m[3].replace(/ -> .*$/, '');
+      rows.push({ name: name, dir: m[1] === 'd', full: (path === '/' ? '' : path) + '/' + name, meta: m[1] === 'd' ? '' : m[1] === 'l' ? 'link' : bytes(+m[2]) });
+    });
+    rows.sort(function (a, b) { return (b.dir - a.dir) || a.name.localeCompare(b.name); });
+    S.files = { path: path, rows: rows, busy: false, err: j.ok === false ? (j.output || 'Could not list ' + path) : '' };
+    render();
+  }).catch(function (e) { S.files = { path: path, rows: [], busy: false, err: e.message }; render(); });
+}
+function confirmThen(title, text, ok, fn) { S.modal = { kind: 'confirm', title: title, text: text, ok: ok, fn: fn }; S.forceRender = true; render(); }
+
+document.addEventListener('click', function (ev) {
+  /* A click on the dimmed backdrop (not the dialog) closes it */
+  if (ev.target.classList && ev.target.classList.contains('modal')) { S.modal = null; S.forceRender = true; render(); return; }
+  var t = ev.target.closest('[data-go],[data-act],[data-open],[data-tab],[data-dir]');
+  if (!t) return;
+  if (t.hasAttribute('data-go')) return go(t.getAttribute('data-go'));
+  if (t.hasAttribute('data-open')) return openContainer(t.getAttribute('data-open'));
+  if (t.hasAttribute('data-tab')) return setTab(t.getAttribute('data-tab'));
+  if (t.hasAttribute('data-dir')) return listDir(t.getAttribute('data-dir'));
+  var act = t.getAttribute('data-act'), name = t.getAttribute('data-name'), image = t.getAttribute('data-image');
+  if (act === 'download') {
+    ev.preventDefault();
+    fetch('/api/logs/' + encodeURIComponent(name) + '/download', { headers: { 'Authorization': 'Bearer ' + token() } }).then(function (r) { return r.blob(); }).then(function (b) {
+      var u = URL.createObjectURL(b), l = document.createElement('a'); l.href = u; l.download = name + '.log'; document.body.appendChild(l); l.click(); l.remove(); URL.revokeObjectURL(u);
+    });
+    return;
+  }
+  switch (act) {
+    case 'run': S.modal = { kind: 'run', image: image || '' }; S.forceRender = true; render(); var f = document.querySelector('[data-form=run] input[name=' + (image ? 'name' : 'image') + ']'); if (f) f.focus(); break;
+    case 'modalClose': S.modal = null; S.forceRender = true; render(); break;
+    case 'modalOk': var fn = S.modal && S.modal.fn; S.modal = null; S.forceRender = true; render(); if (fn) fn(); break;
+    case 'start': case 'stop': case 'restart': action(name, act); break;
+    case 'rm': confirmThen('Delete ' + name + '?', 'The container and its changes to the image are removed. Named volumes are kept.', 'Delete', function () { action(name, 'rm'); }); break;
+    case 'shell': openContainer(name); setTab('exec'); break;
+    case 'back': S.sel = null; S.forceRender = true; render(); break;
+    case 'runningOnly': S.runningOnly = !S.runningOnly; render(); break;
+    case 'charts': S.charts = !S.charts; render(); break;
+    case 'bulkStop': Object.keys(S.picked).filter(function (n) { return S.picked[n]; }).forEach(function (n) { var c = byName(n); if (c && running(c)) action(n, 'stop'); }); S.picked = {}; render(); break;
+    case 'bulkRm':
+      var names = Object.keys(S.picked).filter(function (n) { return S.picked[n] && byName(n); });
+      confirmThen('Delete ' + names.length + ' containers?', names.join(', '), 'Delete', function () { names.forEach(function (n) { action(n, 'rm'); }); S.picked = {}; });
+      break;
+    case 'rmi': confirmThen('Delete image ' + image + '?', 'Containers made from it keep running.', 'Delete', function () {
+      api('/api/images/' + encodeURIComponent(image), { method: 'DELETE' }).then(function (j) { toast(j.ok === false ? 'Could not delete ' + image : 'Deleted ' + image, j.ok === false, j.ok === false ? j.output : ''); loadImages(); }).catch(function (e) { toast('Could not delete ' + image, true, e.message); });
+    }); break;
+    case 'rmvol': var vn = t.getAttribute('data-vol'); confirmThen('Delete volume ' + vn + '?', 'Its data is deleted and cannot be recovered.', 'Delete', function () {
+      api('/api/volumes/' + encodeURIComponent(vn), { method: 'DELETE' }).then(function (j) { toast(j.ok === false ? 'Could not delete ' + vn : 'Deleted ' + vn, j.ok === false, j.ok === false ? j.output : ''); loadVolumes(); }).catch(function (e) { toast('Could not delete ' + vn, true, e.message); });
+    }); break;
+    case 'pull': pull(image); break;
+    case 'term': S.term.open = !S.term.open; S.forceRender = true; render(); var ti = document.getElementById('termIn'); if (ti) ti.focus(); break;
+    case 'termClose': S.term.open = false; S.forceRender = true; render(); break;
+  }
+});
+document.addEventListener('change', function (ev) {
+  var t = ev.target;
+  if (t.hasAttribute('data-pick')) { S.picked[t.getAttribute('data-pick')] = t.checked; S.forceRender = true; render(); }
+  if (t.getAttribute('data-input') === 'termTarget') { S.term.target = t.value; }
+});
+document.addEventListener('input', function (ev) {
+  var t = ev.target;
+  if (t.getAttribute('data-input') === 'q') { S.q = t.value; render(); }
+  if (t.id === 'buildFile') S.buildText = t.value;
+});
+document.addEventListener('keydown', function (ev) {
+  if ((ev.ctrlKey || ev.metaKey) && ev.key.toLowerCase() === 'k') { ev.preventDefault(); var q = document.getElementById('q'); if (q) { q.focus(); q.select(); } }
+  if (ev.key === 'Escape' && S.modal) { S.modal = null; S.forceRender = true; render(); }
+});
+function pull(ref) {
+  if (!ref) return;
+  toast('Pulling ' + ref + '…');
+  return api('/api/images/pull', { method: 'POST', body: { image: ref } }).then(function (j) {
+    toast(j.ok === false ? 'Could not pull ' + ref : 'Pulled ' + ref, j.ok === false, j.ok === false ? j.output : '');
+    loadImages();
+  }).catch(function (e) { toast('Could not pull ' + ref, true, e.message); });
+}
+document.addEventListener('submit', function (ev) {
+  var f = ev.target, kind = f.getAttribute('data-form');
+  if (!kind) return;
+  ev.preventDefault();
+  if (kind === 'login') {
+    setToken(f.token.value.trim(), f.remember.checked);
+    S.needLogin = false; root.innerHTML = ''; boot();
+  } else if (kind === 'exec' || kind === 'term') {
+    var input = f.querySelector('input'), cmd = input.value.trim();
+    var target = kind === 'exec' ? S.sel : S.term.target;
+    if (!cmd || !target) return;
+    input.value = '';
+    var entry = { cmd: cmd, out: '', target: target };
+    if (kind === 'exec') { S.exec.push(entry); S.execBusy = true; } else { S.term.lines.push(entry); S.term.busy = true; }
+    S.forceRender = true; render(); var again = document.getElementById(kind === 'exec' ? 'execIn' : 'termIn'); if (again) again.focus();
+    exec(target, cmd).then(function (j) { entry.out = (j.output || '').replace(/\n$/, ''); entry.bad = j.ok === false; })
+      .catch(function (e) { entry.out = e.message; entry.bad = true; })
+      .then(function () { S.execBusy = false; S.term.busy = false; S.forceRender = true; render(); var a2 = document.getElementById(kind === 'exec' ? 'execIn' : 'termIn'); if (a2) a2.focus(); });
+  } else if (kind === 'run') {
+    var body = { image: f.image.value.trim(), name: f.name.value.trim(), ports: f.ports.value.replace(/\s+/g, ''), memory: f.memory.value.trim(), cpus: f.cpus.value.trim(), env: f.env.value.trim(), start: f.start.checked ? 'true' : 'false' };
+    S.modal.busy = true; S.forceRender = true; render();
+    api('/api/containers', { method: 'POST', body: body }).then(function (j) {
+      if (j.ok === false) { toast('Could not create ' + body.name, true, j.output || j.error); S.modal.busy = false; S.forceRender = true; render(); return; }
+      S.modal = null; toast((body.start === 'true' ? 'Started ' : 'Created ') + body.name); S.screen = 'containers'; refresh();
+    }).catch(function (e) { toast('Could not create ' + body.name, true, e.message); if (S.modal) S.modal.busy = false; S.forceRender = true; render(); });
+  } else if (kind === 'pull') {
+    var ref = f.querySelector('input').value.trim(); if (ref) { f.querySelector('input').value = ''; pull(ref); }
+  } else if (kind === 'volume') {
+    var vn = f.querySelector('input').value.trim(); if (!vn) return;
+    api('/api/volumes', { method: 'POST', body: { name: vn } }).then(function (j) { toast(j.ok === false ? 'Could not create ' + vn : 'Created volume ' + vn, j.ok === false, j.ok === false ? j.output : ''); loadVolumes(); })
+      .catch(function (e) { toast('Could not create ' + vn, true, e.message); });
+    f.querySelector('input').value = '';
+  } else if (kind === 'build') {
+    var tag = document.getElementById('buildTag').value.trim(), content = document.getElementById('buildFile').value;
+    S.buildText = content; S.building = true; S.forceRender = true; render();
+    var t0 = Date.now();
+    api('/api/build', { method: 'POST', body: { tag: tag, content: content } }).then(function (j) {
+      S.builds.push({ tag: tag, ok: j.ok !== false, out: j.output || j.error || '', t: Date.now() / 1000, secs: Math.round((Date.now() - t0) / 1000) });
+    }).catch(function (e) { S.builds.push({ tag: tag, ok: false, out: e.message, t: Date.now() / 1000, secs: Math.round((Date.now() - t0) / 1000) }); })
+      .then(function () { S.building = false; S.forceRender = true; render(); loadImages(); });
+  }
+});
+
+/* ---------- start ---------- */
+var timer = null;
+function boot() {
+  if (!token()) { S.needLogin = true; render(); return; }
+  render();
+  refresh().then(function () { loadImages(); loadVolumes(); loadHub(); });
+  if (timer) clearInterval(timer);
+  timer = setInterval(function () {
+    if (document.hidden) return;
+    refresh();
+    if (S.sel && S.tab === 'logs') loadLogs();
+  }, 3000);
+}
+boot();
+})();
+</script>
+</body>
+</html>
