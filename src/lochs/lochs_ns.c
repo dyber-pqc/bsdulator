@@ -680,7 +680,10 @@ int lochs_idmap_mount_overlay(const char *name, uid_t base, const char *image,
     pid_t c = fork();
     if (c == 0) {
         lochs_croot_enter_mounter();
-        _exit(mount("overlay", merged, "overlay", 0, opts) == 0 ? 0 : errno);
+        /* nodev: device files that came in an image do nothing in the
+         * container (its /dev entries are mounts of their own); nosuid
+         * as well (container processes have no_new_privs anyway) */
+        _exit(mount("overlay", merged, "overlay", MS_NODEV | MS_NOSUID, opts) == 0 ? 0 : errno);
     }
     int st = 0;
     waitpid(c, &st, 0);

@@ -462,15 +462,18 @@ static int box_up(build_box_t *b, const char *image_id, const char *build_dir, i
     mkdir(b->root, 0700);
     if (idmapped) {
         b->ids = lochs_ids_alloc(b->name);
-        if (lochs_idmap_bind(build_dir, b->root, 0, 0, b->ids, LOCHS_ID_COUNT, 0, 0) != 0) {
+        /* nosuid and nodev, as a container's root */
+        if (lochs_idmap_bind(build_dir, b->root, 0, 0, b->ids, LOCHS_ID_COUNT, 0, 1) != 0) {
             fprintf(stderr, "Error: cannot mount the build root: %s\n", strerror(errno));
             box_down(b);
             return -1;
         }
     } else {
         b->ids = LOCHS_ID_BASE;
-        if (mount(build_dir, b->root, NULL, MS_BIND, NULL) != 0) {
+        if (mount(build_dir, b->root, NULL, MS_BIND, NULL) != 0 ||
+            mount(NULL, b->root, NULL, MS_BIND | MS_REMOUNT | MS_NODEV | MS_NOSUID, NULL) != 0) {
             fprintf(stderr, "Error: cannot mount the build root: %s\n", strerror(errno));
+            b->mounted = 1;
             box_down(b);
             return -1;
         }

@@ -1,91 +1,86 @@
 # Security Policy
 
-## Reporting a Vulnerability
+Lochs runs FreeBSD software in containers on Linux (and on Windows,
+through WSL2). Its job is to keep that software away from the host and
+from other containers, so we take reports about that seriously.
 
-If you discover a security vulnerability in Lochs, **please do not open a public issue.** Instead, report it responsibly via email:
+**Lochs is pre-1.0 and its isolation has not been reviewed by anyone
+outside the project.** Read [the threat model](docs/threat-model.md) for
+what it defends against, how, and its known gaps. Until that review is
+done, run only software you trust.
 
-**security@dyber.org**
+## Reporting a vulnerability
 
-Please include:
+Please **do not open a public issue.** Email **security@dyber.org** with:
 
-- Description of the vulnerability
-- Steps to reproduce the issue
-- Affected component(s) and version(s)
-- Potential impact assessment
-- Any suggested fixes (optional but appreciated)
+- what the problem is and which component it is in;
+- how to reproduce it: steps, a Lochfile or image, and the versions of
+  Lochs, bsdulator and the kernel (`uname -r`);
+- what an attacker gains, and from which starting point (see "Who we
+  defend against" in the threat model);
+- a fix or mitigation, if you have one.
 
-### Response Timeline
+A minimal reproduction is more useful than a working exploit. Please
+don't test against systems you don't own.
 
 | Action | Timeframe |
 |--------|-----------|
-| Acknowledgment of report | 48 hours |
-| Initial assessment | 5 business days |
-| Status update to reporter | 10 business days |
-| Fix release (critical) | 30 days |
-| Fix release (non-critical) | Next scheduled release |
+| Acknowledgment | 48 hours |
+| First assessment | 5 business days |
+| Status update | every 10 business days until fixed |
+| Fix released (critical: container escape, host compromise) | 30 days |
+| Fix released (other) | next release |
 
-## Scope
+We will tell you before we publish, and credit you unless you prefer
+otherwise. To encrypt your report, ask for our PGP key at the same
+address with the subject "PGP Key Request".
 
-The following components are in scope for security reports:
+## In scope
 
-### In Scope
+These count as vulnerabilities:
 
-- **Syscall translation layer** — Incorrect or unsafe translation of FreeBSD syscalls to Linux equivalents
-- **ptrace interception** — Vulnerabilities in the process tracing and interception logic
-- **ELF loader** — Malicious ELF binary handling, buffer overflows, or memory corruption
-- **Jail isolation** — Escapes from jail confinement, namespace breakouts, or privilege escalation
-- **VNET networking** — Network namespace isolation failures, unauthorized cross-jail communication
-- **Lochs container management** — Image handling, OverlayFS storage, or compose file parsing vulnerabilities
-- **ABI translation** — Structure translation errors that could lead to memory corruption
-- **Path translation** — Directory traversal or path escape vulnerabilities
+- **Container to host.** A program in a container (even as container
+  root) gets:
+  - host privileges;
+  - access to host files outside its mounts;
+  - access to host processes or the host kernel's global state;
+  - a way to make host-side Lochs act on host paths.
+- **Container to container.** One container reads or changes another's
+  files, processes or memory.
+- **The tracer (bsdulator).** A program crashes it, corrupts its memory,
+  hangs it, or makes it act outside the program's own container.
+- **Images and builds.** Unpacking, building or running an image affects
+  the host beyond that image's own containers.
+- **The dashboard and API.** Any of these:
+  - it can be driven without the token;
+  - another web page can drive it;
+  - the token leaks;
+  - it shows unescaped content from a container.
+- **Lochs Desktop.** A page in the app gets native access, or the window
+  loads anything but the dashboard.
+- **Resource limits.** A container gets past its cgroup limits.
 
-### Out of Scope
+## Out of scope
 
-- Vulnerabilities in FreeBSD binaries themselves (report to [FreeBSD Security](https://www.freebsd.org/security/))
-- Vulnerabilities in the Linux kernel (report to the appropriate kernel security contact)
-- Issues requiring physical access to the machine
-- Social engineering attacks
-- Denial of service through resource exhaustion when running as root (this is a known requirement)
+- Anything that needs host root, or the Windows account that owns the
+  `lochs` WSL distro.
+- Bugs in the Linux kernel's own isolation (report them upstream),
+  unless Lochs could reasonably avoid exposing them.
+- Vulnerabilities in FreeBSD programs themselves (report to
+  [FreeBSD security](https://www.freebsd.org/security/)), unless Lochs
+  makes them worse.
+- Running with an isolation fallback that Lochs warns about, such as no
+  user namespaces. See "Fallbacks" in the threat model.
+- The gaps the threat model lists as known, such as disk use and network
+  policy between containers, unless you found a worse consequence.
+- Exposing the dashboard with `--listen 0.0.0.0` and sharing its token.
+- Social engineering, physical access and side channels.
 
-## Security Considerations
-
-Lochs has inherent security characteristics that users should be aware of:
-
-### Privileged Operations
-
-- Jail and VNET features require **root/sudo** access
-- ptrace usage requires appropriate permissions
-- Network namespace management requires CAP_NET_ADMIN
-- Users should run unprivileged features without root whenever possible
-
-### Architecture
-
-- The bsdulator engine intercepts syscalls via ptrace — the traced process runs with the caller's privileges
-- Jail isolation relies on Linux namespaces (mount, PID, network, UTS) for containment
-- Path translation confines FreeBSD binary file access to the specified root directory
-- No sandboxing is applied beyond Linux namespace isolation for jail features
-
-### Recommendations
-
-- Run Lochs with the minimum privileges required for your use case
-- Use jail features only in trusted environments
-- Keep your Linux kernel updated for namespace security fixes
-- Do not run untrusted FreeBSD binaries without reviewing them first
-- Use VNET isolation when running multiple jails that should not communicate
-
-## Supported Versions
+## Supported versions
 
 | Version | Supported |
 |---------|-----------|
-| Latest on `main` | Yes |
-| Older commits | Best effort |
+| Latest on the main development branch | Yes |
+| Older commits and releases | Best effort |
 
-As Lochs is pre-1.0, security fixes are applied to the `main` branch only.
-
-## Credit
-
-We are happy to credit security researchers who responsibly disclose vulnerabilities (unless you prefer to remain anonymous). Let us know your preference when reporting.
-
-## PGP Key
-
-If you need to encrypt your report, request our PGP key by emailing security@dyber.org with the subject line "PGP Key Request".
+Before 1.0, fixes go to the development branch only.

@@ -225,7 +225,8 @@ int lochs_storage_mount_container(lochs_jail_t *jail) {
         fprintf(stderr, "Error: storage paths may not contain ','\n");
         return -1;
     }
-    snprintf(opts, sizeof(opts), "lowerdir=%.900s,upperdir=%.900s,workdir=%.900s",
+    /* nodev, nosuid: as for the idmapped overlay (lochs_ns.c) */
+    snprintf(opts, sizeof(opts), "nodev,nosuid,lowerdir=%.900s,upperdir=%.900s,workdir=%.900s",
              jail->image_path, jail->diff_path, jail->work_path);
 
     const char *argv[] = { "mount", "-t", "overlay", "overlay", "-o", opts,

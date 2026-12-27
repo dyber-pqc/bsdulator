@@ -749,7 +749,9 @@ static pid_t start_port_forward(int host_port, int container_port, const char *p
     char listen_spec[64], connect_spec[64];
     int udp = (strcmp(protocol, "udp") == 0);
 
-    snprintf(listen_spec, sizeof(listen_spec), "%s-LISTEN:%d,fork,reuseaddr",
+    /* su=nobody: the forwarder gives up root once it is listening (it
+     * handles traffic from the network) */
+    snprintf(listen_spec, sizeof(listen_spec), "%s-LISTEN:%d,fork,reuseaddr,su=nobody",
              udp ? "UDP" : "TCP", host_port);
     snprintf(connect_spec, sizeof(connect_spec), "%s:%s:%d",
              udp ? "UDP" : "TCP", target_ip ? target_ip : "127.0.0.1", container_port);
