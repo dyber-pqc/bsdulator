@@ -6,7 +6,7 @@
 
 set -e
 
-FREEBSD_VERSION="14.3"
+FREEBSD_VERSION="15.2"
 FREEBSD_ARCH="amd64"
 BASE_FILE="base.txz"
 
@@ -14,7 +14,7 @@ BASE_FILE="base.txz"
 MIRRORS=(
     "https://download.freebsd.org/ftp/releases/${FREEBSD_ARCH}/${FREEBSD_VERSION}-RELEASE"
     "https://ftp.freebsd.org/pub/FreeBSD/releases/${FREEBSD_ARCH}/${FREEBSD_VERSION}-RELEASE"
-    "https://ftp1.us.freebsd.org/pub/FreeBSD/releases/${FREEBSD_ARCH}/${FREEBSD_VERSION}-RELEASE"
+    "https://ftp-archive.freebsd.org/pub/FreeBSD-Archive/old-releases/${FREEBSD_ARCH}/${FREEBSD_VERSION}-RELEASE"
 )
 
 # Directory for FreeBSD root
@@ -86,7 +86,7 @@ if [ ! -f "${BASE_FILE}" ] || [ $(stat -c%s "${BASE_FILE}" 2>/dev/null || echo 0
         echo "You can manually download base.txz from:"
         echo "  https://download.freebsd.org/releases/amd64/"
         echo ""
-        echo "Look for the latest version (e.g., 14.0-RELEASE, 14.1-RELEASE)"
+        echo "Look for a supported release (e.g., 15.2-RELEASE)"
         echo "and download base.txz to: ${FREEBSD_ROOT}/"
         echo ""
         echo "Then run this script again."

@@ -39,6 +39,12 @@
 #endif
 #include <asm/prctl.h>  /* For ARCH_SET_FS, etc. */
 #include "bsdulator.h"
+#include "bsdulator/signal_emul.h"
+#include "bsdulator/kqueue_emul.h"
+#include "bsdulator/msg_emul.h"
+#include "bsdulator/thread_emul.h"
+#include "bsdulator/pidmap.h"
+#include "bsdulator/jail.h"
 #include "../runtime/freebsd_runtime.h"
 
 /* Forward declarations for emulation handlers */
@@ -48,6 +54,9 @@ static long emul_syscall(pid_t pid, uint64_t args[6]);
 static long emul_sysctlbyname(pid_t pid, uint64_t args[6]);
 static long emul_connect(pid_t pid, uint64_t args[6]);
 static long emul_bind(pid_t pid, uint64_t args[6]);
+static long emul_utimensat(pid_t pid, uint64_t args[6]);
+static long emul_futimens(pid_t pid, uint64_t args[6]);
+static long emul_futimes(pid_t pid, uint64_t args[6]);
 static long emul_sendto(pid_t pid, uint64_t args[6]);
 static long emul_socket(pid_t pid, uint64_t args[6]);
 static long emul_setsockopt(pid_t pid, uint64_t args[6]);
@@ -55,11 +64,8 @@ static long emul_getsockopt(pid_t pid, uint64_t args[6]);
 /* Jail syscalls are now implemented in src/jail/jail.c
  * Declarations are in include/bsdulator/jail.h
  */
-static long emul_kqueue(pid_t pid, uint64_t args[6]);
-static long emul_kevent(pid_t pid, uint64_t args[6]);
 static long emul_issetugid(pid_t pid, uint64_t args[6]);
 static long emul_yield(pid_t pid, uint64_t args[6]);
-static long emul_rfork(pid_t pid, uint64_t args[6]);
 static long emul_cap_enter(pid_t pid, uint64_t args[6]);
 static long emul_cap_getmode(pid_t pid, uint64_t args[6]);
 static long emul_cap_rights_limit(pid_t pid, uint64_t args[6]);
@@ -71,18 +77,11 @@ static long emul_seteuid(pid_t pid, uint64_t args[6]);
 static long emul_setegid(pid_t pid, uint64_t args[6]);
 static long emul_mkfifo(pid_t pid, uint64_t args[6]);
 static long emul_thr_self(pid_t pid, uint64_t args[6]);
-static long emul_thr_exit(pid_t pid, uint64_t args[6]);
-static long emul_thr_kill(pid_t pid, uint64_t args[6]);
 static long emul_thr_wake(pid_t pid, uint64_t args[6]);
 static long emul_clock_gettime(pid_t pid, uint64_t args[6]);
-static long emul_sigprocmask(pid_t pid, uint64_t args[6]);
-static long emul_sigaction(pid_t pid, uint64_t args[6]);
-static long emul_sigfastblock(pid_t pid, uint64_t args[6]);
 static long emul_cpuset_getaffinity(pid_t pid, uint64_t args[6]);
 static long emul_minherit(pid_t pid, uint64_t args[6]);
 static long emul_rtprio_thread(pid_t pid, uint64_t args[6]);
-static long emul_umtx_op(pid_t pid, uint64_t args[6]);
-static long emul_getcontext(pid_t pid, uint64_t args[6]);
 static long emul_sysarch(pid_t pid, uint64_t args[6]);
 static long emul_pathconf(pid_t pid, uint64_t args[6]);
 static long emul_fpathconf(pid_t pid, uint64_t args[6]);
@@ -146,7 +145,7 @@ int syscall_init(void) {
      * Process control syscalls
      */
     EMUL(FBSD_SYS_syscall, "syscall", emul_syscall);
-    TRANS(FBSD_SYS_exit, SYS_exit, "exit");
+    TRANS(FBSD_SYS_exit, SYS_exit_group, "exit");  /* the whole process, all threads */
     TRANS(FBSD_SYS_fork, SYS_fork, "fork");
     TRANS(FBSD_SYS_vfork, SYS_vfork, "vfork");
     TRANS(FBSD_SYS_execve, SYS_execve, "execve");
@@ -188,7 +187,7 @@ int syscall_init(void) {
     EMUL(FBSD_SYS_mkfifo, "mkfifo", emul_mkfifo);
     TRANS(FBSD_SYS_dup, SYS_dup, "dup");
     TRANS(FBSD_SYS_dup2, SYS_dup2, "dup2");
-    TRANS(FBSD_SYS_fcntl, SYS_fcntl, "fcntl");
+    EMUL(FBSD_SYS_fcntl, "fcntl", sig_emul_fcntl);
     TRANS(FBSD_SYS_flock, SYS_flock, "flock");
     TRANS(FBSD_SYS_fsync, SYS_fsync, "fsync");
     TRANS(FBSD_SYS_fdatasync, SYS_fdatasync, "fdatasync");
@@ -221,7 +220,7 @@ int syscall_init(void) {
     TRANS(FBSD_SYS_symlinkat, SYS_symlinkat, "symlinkat");
     TRANS(FBSD_SYS_unlinkat, SYS_unlinkat, "unlinkat");
     TRANS(FBSD_SYS_futimesat, SYS_futimesat, "futimesat");
-    TRANS(FBSD_SYS_utimensat, SYS_utimensat, "utimensat");
+    EMUL(FBSD_SYS_utimensat, "utimensat", emul_utimensat);  /* UTIME_* values */
     
     /* stat family */
     TRANS(FBSD_SYS_fstat, SYS_fstat, "fstat");
@@ -283,8 +282,8 @@ int syscall_init(void) {
     TRANS(FBSD_SYS_socketpair, SYS_socketpair, "socketpair");
     EMUL(FBSD_SYS_sendto, "sendto", emul_sendto);  /* sockaddr translation */
     TRANS(FBSD_SYS_recvfrom, SYS_recvfrom, "recvfrom");
-    TRANS(FBSD_SYS_sendmsg, SYS_sendmsg, "sendmsg");
-    TRANS(FBSD_SYS_recvmsg, SYS_recvmsg, "recvmsg");
+    EMUL(FBSD_SYS_sendmsg, "sendmsg", msg_emul_sendmsg);  /* msghdr/cmsg layout */
+    EMUL(FBSD_SYS_recvmsg, "recvmsg", msg_emul_recvmsg);
     EMUL(FBSD_SYS_getsockopt, "getsockopt", emul_getsockopt);  /* sockopt translation */
     EMUL(FBSD_SYS_setsockopt, "setsockopt", emul_setsockopt);  /* sockopt translation */
     TRANS(FBSD_SYS_getsockname, SYS_getsockname, "getsockname");
@@ -304,8 +303,10 @@ int syscall_init(void) {
     TRANS(FBSD_SYS_getitimer, SYS_getitimer, "getitimer");
     TRANS(FBSD_SYS_setitimer, SYS_setitimer, "setitimer");
     TRANS(FBSD_SYS_utimes, SYS_utimes, "utimes");
-    TRANS(FBSD_SYS_futimes, SYS_futimesat, "futimes");
-    TRANS(FBSD_SYS_futimens, SYS_utimensat, "futimens");
+    /* futimes(fd, tv) and futimens(fd, ts) are Linux futimesat/utimensat
+     * with a NULL path; UTIME_NOW/UTIME_OMIT differ */
+    EMUL(FBSD_SYS_futimes, "futimes", emul_futimes);
+    EMUL(FBSD_SYS_futimens, "futimens", emul_futimens);
     
     /* Timer syscalls */
     TRANS(FBSD_SYS_ktimer_create, SYS_timer_create, "timer_create");
@@ -322,16 +323,19 @@ int syscall_init(void) {
      * FreeBSD sigset_t = 16 bytes (128 signals)
      * Linux sigset_t = 8 bytes (64 signals)
      */
-    EMUL(FBSD_SYS_sigaction, "sigaction", emul_sigaction);
-    EMUL(FBSD_SYS_sigprocmask, "sigprocmask", emul_sigprocmask);
-    TRANS(FBSD_SYS_sigpending, SYS_rt_sigpending, "sigpending");
-    TRANS(FBSD_SYS_sigsuspend, SYS_rt_sigsuspend, "sigsuspend");
-    TRANS(FBSD_SYS_sigaltstack, SYS_sigaltstack, "sigaltstack");
-    TRANS(FBSD_SYS_sigwait, SYS_rt_sigtimedwait, "sigwait");
-    TRANS(FBSD_SYS_sigtimedwait, SYS_rt_sigtimedwait, "sigtimedwait");
-    TRANS(FBSD_SYS_sigwaitinfo, SYS_rt_sigtimedwait, "sigwaitinfo");
+    /* FreeBSD signal state is kept per process by the tracer
+     * (src/signal/signal_emul.c). */
+    EMUL(FBSD_SYS_sigaction, "sigaction", sig_emul_sigaction);
+    EMUL(FBSD_SYS_sigprocmask, "sigprocmask", sig_emul_sigprocmask);
+    EMUL(FBSD_SYS_sigpending, "sigpending", sig_emul_sigpending);
+    EMUL(FBSD_SYS_sigsuspend, "sigsuspend", sig_emul_sigsuspend);
+    EMUL(FBSD_SYS_sigaltstack, "sigaltstack", sig_emul_sigaltstack);
+    EMUL(FBSD_SYS_sigwait, "sigwait", sig_emul_sigwait);
+    EMUL(FBSD_SYS_sigtimedwait, "sigtimedwait", sig_emul_sigtimedwait);
+    EMUL(FBSD_SYS_sigwaitinfo, "sigwaitinfo", sig_emul_sigwaitinfo);
     TRANS(FBSD_SYS_sigqueue, SYS_rt_sigqueueinfo, "sigqueue");
-    EMUL(FBSD_SYS_sigfastblock, "sigfastblock", emul_sigfastblock);
+    EMUL(FBSD_SYS_sigfastblock, "sigfastblock", sig_emul_sigfastblock);
+    EMUL(FBSD_SYS_sigreturn, "sigreturn", sig_emul_sigreturn);
     
     /*
      * Resource limit syscalls
@@ -374,16 +378,20 @@ int syscall_init(void) {
      * Pipe syscalls
      */
     TRANS(FBSD_SYS_pipe2, SYS_pipe2, "pipe2");
+    EMUL(FBSD_SYS_procctl, "procctl", sig_emul_procctl);
+    EMUL(FBSD_SYS_wait6, "wait6", sig_emul_wait6);
     
     /*
      * Threading syscalls - needed for libthr
      */
     EMUL(FBSD_SYS_thr_self, "thr_self", emul_thr_self);
-    EMUL(FBSD_SYS_thr_exit, "thr_exit", emul_thr_exit);
-    EMUL(FBSD_SYS_thr_kill, "thr_kill", emul_thr_kill);
+    EMUL(FBSD_SYS_thr_new, "thr_new", thr_emul_new);
+    EMUL(FBSD_SYS_thr_exit, "thr_exit", thr_emul_exit);
+    EMUL(FBSD_SYS_thr_kill, "thr_kill", thr_emul_kill);
+    EMUL(FBSD_SYS_thr_kill2, "thr_kill2", thr_emul_kill2);
     EMUL(FBSD_SYS_thr_wake, "thr_wake", emul_thr_wake);
     EMUL(FBSD_SYS_rtprio_thread, "rtprio_thread", emul_rtprio_thread);
-    EMUL(FBSD_SYS__umtx_op, "_umtx_op", emul_umtx_op);
+    EMUL(FBSD_SYS__umtx_op, "_umtx_op", thr_emul_umtx_op);
     
     /*
      * CPU affinity - FreeBSD syscall 487
@@ -398,7 +406,9 @@ int syscall_init(void) {
     /*
      * Context syscalls
      */
-    EMUL(FBSD_SYS_getcontext, "getcontext", emul_getcontext);
+    EMUL(FBSD_SYS_getcontext, "getcontext", sig_emul_getcontext);
+    EMUL(FBSD_SYS_setcontext, "setcontext", sig_emul_setcontext);
+    EMUL(FBSD_SYS_swapcontext, "swapcontext", sig_emul_swapcontext);
     
     /*
      * Misc syscalls
@@ -428,7 +438,7 @@ int syscall_init(void) {
     EMUL(FBSD_SYS___sysctlbyname, "__sysctlbyname", emul_sysctlbyname);
     EMUL(FBSD_SYS_issetugid, "issetugid", emul_issetugid);
     EMUL(FBSD_SYS_yield, "yield", emul_yield);
-    EMUL(FBSD_SYS_rfork, "rfork", emul_rfork);
+    EMUL(FBSD_SYS_rfork, "rfork", thr_emul_rfork);
     
     /* Jail syscalls - core of Jailhouse */
     EMUL(FBSD_SYS_jail, "jail", emul_jail);
@@ -438,8 +448,9 @@ int syscall_init(void) {
     EMUL(FBSD_SYS_jail_remove, "jail_remove", emul_jail_remove);
     
     /* kqueue - needs epoll translation */
-    EMUL(FBSD_SYS_kqueue, "kqueue", emul_kqueue);
-    EMUL(FBSD_SYS_kevent, "kevent", emul_kevent);
+    EMUL(FBSD_SYS_kqueue, "kqueue", kq_emul_kqueue);
+    EMUL(FBSD_SYS_kqueuex, "kqueuex", kq_emul_kqueue);
+    EMUL(FBSD_SYS_kevent, "kevent", kq_emul_kevent);
     
     /* Capsicum */
     EMUL(FBSD_SYS_cap_enter, "cap_enter", emul_cap_enter);
@@ -507,6 +518,12 @@ int syscall_translate_args(int freebsd_nr, uint64_t *args) {
      * Return 1 if args were modified, 0 otherwise
      */
     switch (freebsd_nr) {
+        case FBSD_SYS_getdirentries:
+            /* A FreeBSD dirent is at most 8 bytes longer than Linux's, and
+             * a Linux one is at least 24: ask for 3/4 of the buffer, so
+             * the translation always fits in what the program gave */
+            args[2] = (args[2] > 0xffffffffu ? 0xffffffffu : args[2]) / 4 * 3;
+            return 1;
         case FBSD_SYS_open:
             /* open(path, flags, mode) - flags at args[1] */
             args[1] = abi_translate_open_flags(args[1]);
@@ -526,16 +543,33 @@ int syscall_translate_args(int freebsd_nr, uint64_t *args) {
             return 1;
             
         case FBSD_SYS_kill:
-        case FBSD_SYS_sigaction:
-        case FBSD_SYS_sigprocmask:
-            /* Translate signal number */
-            args[0] = abi_translate_signal(args[0]);
+            /* kill(pid, sig): the signal is the second argument */
+            if (args[1] != 0 && sig_fbsd_to_linux((int)args[1]) != 0)
+                args[1] = (uint64_t)sig_fbsd_to_linux((int)args[1]);
             return 1;
-            
-        case FBSD_SYS_fcntl:
-            /* Translate fcntl command */
-            BSD_WARN("fcntl: fd=%d cmd=%lu (0x%lx)", (int)args[0], args[1], args[1]);
-            args[1] = abi_translate_fcntl_cmd(args[1]);
+
+        case FBSD_SYS_accept4: {
+            /* accept4(s, addr, addrlen, flags): SOCK_CLOEXEC/SOCK_NONBLOCK */
+            uint64_t f = args[3], l = 0;
+            if (f & 0x10000000) l |= 0x80000;  /* SOCK_CLOEXEC */
+            if (f & 0x20000000) l |= 0x800;    /* SOCK_NONBLOCK */
+            args[3] = l;
+            return 1;
+        }
+
+        case FBSD_SYS_recvfrom:
+            /* recvfrom(s, buf, len, flags, from, fromlen) */
+            args[3] = msg_flags_to_linux((uint32_t)args[3]);
+            return 1;
+
+        case FBSD_SYS_pipe2:
+            /* pipe2(fds, flags): O_CLOEXEC and O_NONBLOCK differ */
+            args[1] = abi_translate_open_flags(args[1]);
+            return 1;
+
+        case FBSD_SYS_wait4:
+            /* wait4(pid, status, options, rusage) */
+            args[2] = sig_wait_options_to_linux(args[2]);
             return 1;
             
         case FBSD_SYS_fstatat:
@@ -543,9 +577,13 @@ int syscall_translate_args(int freebsd_nr, uint64_t *args) {
         case FBSD_SYS_fchmodat:
         case FBSD_SYS_fchownat:
         case FBSD_SYS_unlinkat:
-            /* Translate AT_ flags (arg[3] for most *at syscalls) */
-            args[3] = abi_translate_at_flags(args[3]);
+        case FBSD_SYS_linkat: {
+            /* AT_ flags: their argument differs per syscall (fchownat's
+             * is the 5th; translating the 4th lost the group) */
+            int a = abi_at_flags_arg(freebsd_nr);
+            args[a] = (uint64_t)(unsigned int)abi_translate_at_flags((int)args[a]);
             return 1;
+        }
         default:
             return 0;
     }
@@ -595,69 +633,11 @@ static long emul_getdtablesize(pid_t pid, uint64_t args[6]) {
 }
 
 static long emul_syscall(pid_t pid, uint64_t args[6]) {
-    /* FreeBSD indirect syscall - arg0 is real syscall number, others shift */
-    int real_syscall = (int)args[0];
-
-    BSD_WARN("indirect syscall: real syscall = %d", real_syscall);
-
-    /* Look up the real syscall */
-    const syscall_entry_t *entry = syscall_get_entry(real_syscall);
-    if (!entry || entry->type == SYSCALL_UNSUPPORTED) {
-        BSD_WARN("indirect syscall %d unsupported", real_syscall);
-        return -ENOSYS;
-    }
-
-    /*
-     * For fork/vfork/clone, we can't execute from BSDulator's context.
-     * Instead, rewrite the child's registers to execute the real syscall.
-     */
-    if (real_syscall == FBSD_SYS_fork || real_syscall == FBSD_SYS_vfork ||
-        entry->linux_nr == SYS_fork || entry->linux_nr == SYS_vfork || 
-        entry->linux_nr == SYS_clone) {
-        
-        struct user_regs_struct regs;
-        if (ptrace(PTRACE_GETREGS, pid, NULL, &regs) < 0) {
-            BSD_ERROR("indirect syscall: failed to get regs");
-            return -ENOSYS;
-        }
-
-        /* Change syscall number from 0 (indirect) to the real Linux syscall */
-        regs.orig_rax = entry->linux_nr;
-        regs.rax = entry->linux_nr;
-        
-        /* Shift arguments: arg1->arg0, arg2->arg1, etc. */
-        regs.rdi = args[1];
-        regs.rsi = args[2];
-        regs.rdx = args[3];
-        regs.r10 = args[4];
-        regs.r8 = args[5];
-        regs.r9 = 0;
-
-        if (ptrace(PTRACE_SETREGS, pid, NULL, &regs) < 0) {
-            BSD_ERROR("indirect syscall: failed to set regs");
-            return -ENOSYS;
-        }
-
-        BSD_WARN("indirect syscall: rewrote syscall 0 -> %d (Linux %d) for fork/vfork",
-                 real_syscall, entry->linux_nr);
-        
-        /* Return special value to indicate "don't skip, let it execute" */
-        return -EAGAIN;  /* Special: means "execute normally" */
-    }
-
-    /* For other translated syscalls, execute directly (they don't fork) */
-    if (entry->type == SYSCALL_TRANSLATED || entry->type == SYSCALL_PASSTHROUGH) {
-        uint64_t shifted_args[6] = { args[1], args[2], args[3], args[4], args[5], 0 };
-        return syscall(entry->linux_nr, shifted_args[0], shifted_args[1],
-                       shifted_args[2], shifted_args[3], shifted_args[4], shifted_args[5]);
-    }
-
-    /* For emulated syscalls, call handler with shifted args */
-    if (entry->type == SYSCALL_EMULATED && entry->handler) {
-        uint64_t shifted_args[6] = { args[1], args[2], args[3], args[4], args[5], 0 };
-        return entry->handler(pid, shifted_args);
-    }
-
+    /* syscall(2) and __syscall(2) are unwrapped at syscall entry, in the
+     * program's registers (interceptor.c, unwrap_indirect), and never get
+     * here. Never run a program's syscall in the tracer itself. */
+    (void)pid;
+    (void)args;
     return -ENOSYS;
 }
 
@@ -692,18 +672,6 @@ static long emul_yield(pid_t pid, uint64_t args[6]) {
     return sched_yield();
 }
 
-static long emul_rfork(pid_t pid, uint64_t args[6]) {
-    (void)pid;
-    (void)args;
-    
-    /*
-     * rfork is similar to Linux clone()
-     * TODO: Implement proper flag translation
-     */
-    BSD_WARN("rfork not implemented, using fork()");
-    return fork();
-}
-
 static long emul_seteuid(pid_t pid, uint64_t args[6]) {
     (void)pid;
     
@@ -722,11 +690,13 @@ static long emul_setegid(pid_t pid, uint64_t args[6]) {
 
 static long emul_mkfifo(pid_t pid, uint64_t args[6]) {
     (void)pid;
-    
-    /* mkfifo(path, mode) -> mknod(path, mode | S_IFIFO, 0) */
-    const char *path = (const char *)args[0];
-    mode_t mode = (mode_t)args[1];
-    return syscall(SYS_mknod, path, mode | 0010000 /* S_IFIFO */, 0);
+
+    /* mkfifo(path, mode) -> mknod(path, mode | S_IFIFO, 0), run by the
+     * program itself (its root, its working directory, its rights);
+     * only permission bits from the mode */
+    args[1] = (args[1] & 07777) | 0010000 /* S_IFIFO */;
+    args[2] = 0;
+    return -EAGAIN;
 }
 
 /*
@@ -743,8 +713,9 @@ static long emul_thr_self(pid_t pid, uint64_t args[6]) {
      */
     uint64_t id_addr = args[0];  /* Pointer in CHILD's memory */
     
-    /* For single-threaded process, TID == PID */
-    long tid = (long)pid;
+    /* The calling thread's id as the program sees it (its PID namespace):
+     * libthr uses it as the owner word of PI futexes */
+    long tid = (long)pid_to_ns(pid);
     
     BSD_TRACE("thr_self: writing tid=%ld (child pid) to addr=0x%lx", tid, id_addr);
     
@@ -765,16 +736,7 @@ static long emul_thr_self(pid_t pid, uint64_t args[6]) {
     return 0;  /* Success */
 }
 
-static long emul_thr_exit(pid_t pid, uint64_t args[6]) {
-    (void)pid;
-    
-    /* Thread exit - translate to exit_group or exit */
-    long *state = (long *)args[0];
-    (void)state;  /* FreeBSD writes exit state here */
-    
-    /* Just exit the thread */
-    return syscall(SYS_exit, 0);
-}
+
 
 /*
  * thr_wake - wake a thread
@@ -849,447 +811,14 @@ static long emul_rtprio_thread(pid_t pid, uint64_t args[6]) {
 #define UMTX_OP_SHM            25
 #define UMTX_OP_ROBUST_LISTS   26
 
-static long emul_umtx_op(pid_t pid, uint64_t args[6]) {
-    (void)pid;
 
-    uint64_t obj = args[0];
-    int op = (int)args[1];
-    unsigned long val = (unsigned long)args[2];
-    /* void *uaddr = (void *)args[3]; */
-    /* void *uaddr2 = (void *)args[4]; */
-
-    BSD_TRACE("_umtx_op: op=%d obj=0x%lx val=%lu", op, obj, val);
-
-    switch (op) {
-    case UMTX_OP_WAIT:
-    case UMTX_OP_WAIT_UINT:
-    case UMTX_OP_WAIT_UINT_PRIVATE:
-        /*
-         * Wait until *obj != val. Map to futex WAIT.
-         * For now, return 0 (success / spurious wakeup) to let the caller
-         * retry its check. This avoids blocking the ptrace tracer.
-         */
-        BSD_TRACE("_umtx_op WAIT: returning spurious wakeup");
-        return 0;
-
-    case UMTX_OP_WAKE:
-    case UMTX_OP_WAKE_PRIVATE:
-        /* Wake up to 'val' threads waiting on obj */
-        BSD_TRACE("_umtx_op WAKE: obj=0x%lx count=%lu", obj, val);
-        return 0;
-
-    case UMTX_OP_NWAKE_PRIVATE:
-        /* Wake multiple addresses at once */
-        BSD_TRACE("_umtx_op NWAKE_PRIVATE: count=%lu", val);
-        return 0;
-
-    case UMTX_OP_MUTEX_TRYLOCK:
-    case UMTX_OP_MUTEX_LOCK:
-    case UMTX_OP_MUTEX_UNLOCK:
-    case UMTX_OP_MUTEX_WAIT:
-    case UMTX_OP_MUTEX_WAKE2:
-        /* Mutex operations — return success to let userspace handle contention */
-        BSD_TRACE("_umtx_op MUTEX op=%d: returning success", op);
-        return 0;
-
-    case UMTX_OP_CV_WAIT:
-        /* Condition variable wait — return spurious wakeup */
-        BSD_TRACE("_umtx_op CV_WAIT: returning spurious wakeup");
-        return 0;
-
-    case UMTX_OP_CV_SIGNAL:
-        /* Wake one thread on condition variable */
-        BSD_TRACE("_umtx_op CV_SIGNAL");
-        return 0;
-
-    case UMTX_OP_CV_BROADCAST:
-        /* Wake all threads on condition variable */
-        BSD_TRACE("_umtx_op CV_BROADCAST");
-        return 0;
-
-    case UMTX_OP_SET_CEILING:
-        /* Priority ceiling for mutex — return success */
-        return 0;
-
-    case UMTX_OP_RW_RDLOCK:
-    case UMTX_OP_RW_WRLOCK:
-    case UMTX_OP_RW_UNLOCK:
-        /* Read-write lock operations — return success */
-        BSD_TRACE("_umtx_op RW op=%d: returning success", op);
-        return 0;
-
-    case UMTX_OP_SEM2_WAIT:
-        /* Semaphore wait — return spurious wakeup */
-        return 0;
-
-    case UMTX_OP_SEM2_WAKE:
-        /* Semaphore wake */
-        return 0;
-
-    case UMTX_OP_ROBUST_LISTS:
-        /* Robust mutex list registration — return success */
-        return 0;
-
-    default:
-        BSD_WARN("_umtx_op: unknown op=%d, returning success", op);
-        return 0;
-    }
-}
 
 /*
  * Jail syscall emulation - implemented in src/jail/jail.c
  * These are critical for the Jailhouse.io project!
  */
 
-/*
- * kqueue emulation using epoll
- * 
- * kqueue() creates an event notification queue, similar to Linux epoll.
- * We create an epoll instance and return its fd.
- */
 
-static long emul_kqueue(pid_t pid, uint64_t args[6]) {
-    (void)pid;
-    (void)args;
-    
-    /*
-     * Create an epoll instance to back the kqueue.
-     * epoll_create1(0) is equivalent to kqueue() for basic usage.
-     */
-    int epfd = epoll_create1(0);
-    if (epfd < 0) {
-        BSD_WARN("kqueue(): epoll_create1 failed: %s", strerror(errno));
-        return -errno;
-    }
-    
-    BSD_INFO("kqueue(): created epoll fd %d as kqueue", epfd);
-    return epfd;
-}
-
-/*
- * FreeBSD kevent filter and flag constants
- */
-#define FBSD_EVFILT_READ     (-1)
-#define FBSD_EVFILT_WRITE    (-2)
-#define FBSD_EVFILT_AIO      (-3)
-#define FBSD_EVFILT_VNODE    (-4)
-#define FBSD_EVFILT_PROC     (-5)
-#define FBSD_EVFILT_SIGNAL   (-6)
-#define FBSD_EVFILT_TIMER    (-7)
-#define FBSD_EVFILT_USER     (-11)
-
-#define FBSD_EV_ADD          0x0001
-#define FBSD_EV_DELETE       0x0002
-#define FBSD_EV_ENABLE       0x0004
-#define FBSD_EV_DISABLE      0x0008
-#define FBSD_EV_ONESHOT      0x0010
-#define FBSD_EV_CLEAR        0x0020
-#define FBSD_EV_EOF          0x8000
-#define FBSD_EV_ERROR        0x4000
-
-/* FreeBSD struct kevent layout (amd64): 64 bytes */
-struct fbsd_kevent {
-    uint64_t ident;     /* identifier (fd, signal, timer id) */
-    int16_t  filter;    /* filter type (EVFILT_*) */
-    uint16_t flags;     /* action flags (EV_*) */
-    uint32_t fflags;    /* filter-specific flags */
-    int64_t  data;      /* filter-specific data */
-    uint64_t udata;     /* opaque user data */
-    uint64_t ext[4];    /* extensions (FreeBSD 11+) */
-};
-
-/*
- * Tracking table for kqueue entries.
- * Maps kqueue (ident, filter) pairs to backing Linux fds (for timers, signals).
- */
-#define KQ_MAX_ENTRIES 256
-typedef struct {
-    int      kq_fd;       /* Which epoll fd this belongs to */
-    int16_t  filter;      /* EVFILT_* */
-    uint64_t ident;       /* Original ident */
-    int      backing_fd;  /* timerfd/signalfd/-1 for direct fds */
-    uint64_t udata;       /* Preserved user data */
-    int      active;      /* Entry in use */
-} kq_entry_t;
-
-static kq_entry_t kq_entries[KQ_MAX_ENTRIES];
-static int kq_entry_count = 0;
-
-static kq_entry_t *kq_find_entry(int kq, int16_t filter, uint64_t ident) {
-    for (int i = 0; i < kq_entry_count; i++) {
-        if (kq_entries[i].active && kq_entries[i].kq_fd == kq &&
-            kq_entries[i].filter == filter && kq_entries[i].ident == ident)
-            return &kq_entries[i];
-    }
-    return NULL;
-}
-
-static kq_entry_t *kq_alloc_entry(void) {
-    /* Reuse inactive slot */
-    for (int i = 0; i < kq_entry_count; i++) {
-        if (!kq_entries[i].active) return &kq_entries[i];
-    }
-    if (kq_entry_count < KQ_MAX_ENTRIES)
-        return &kq_entries[kq_entry_count++];
-    return NULL;
-}
-
-/*
- * kevent emulation using epoll + timerfd + signalfd
- *
- * Process changelist (register/deregister events), then optionally wait
- * for events via epoll_wait and translate back to kevent format.
- */
-static long emul_kevent(pid_t pid, uint64_t args[6]) {
-    int kq = (int)args[0];
-    uint64_t changelist_addr = args[1];
-    int nchanges = (int)args[2];
-    uint64_t eventlist_addr = args[3];
-    int nevents = (int)args[4];
-    uint64_t timeout_addr = args[5];
-
-    BSD_TRACE("kevent(): kq=%d nchanges=%d nevents=%d", kq, nchanges, nevents);
-
-    /* Process changelist — register/deregister events */
-    for (int i = 0; i < nchanges && i < 64; i++) {
-        struct fbsd_kevent kev;
-        struct iovec local = { &kev, sizeof(kev) };
-        struct iovec remote = { (void *)(changelist_addr + (uint64_t)i * sizeof(kev)),
-                                sizeof(kev) };
-        if (process_vm_readv(pid, &local, 1, &remote, 1, 0) < 0) {
-            BSD_WARN("kevent: failed to read changelist[%d]", i);
-            continue;
-        }
-
-        BSD_TRACE("kevent change[%d]: ident=%lu filter=%d flags=0x%x",
-            i, kev.ident, kev.filter, kev.flags);
-
-        if (kev.flags & FBSD_EV_ADD) {
-            struct epoll_event ev;
-            memset(&ev, 0, sizeof(ev));
-            int target_fd = (int)kev.ident;
-
-            switch (kev.filter) {
-            case FBSD_EVFILT_READ:
-                ev.events = EPOLLIN;
-                if (kev.flags & FBSD_EV_ONESHOT) ev.events |= EPOLLONESHOT;
-                if (kev.flags & FBSD_EV_CLEAR) ev.events |= EPOLLET;
-                ev.data.u64 = kev.ident;
-                epoll_ctl(kq, EPOLL_CTL_ADD, target_fd, &ev);
-                break;
-
-            case FBSD_EVFILT_WRITE:
-                ev.events = EPOLLOUT;
-                if (kev.flags & FBSD_EV_ONESHOT) ev.events |= EPOLLONESHOT;
-                if (kev.flags & FBSD_EV_CLEAR) ev.events |= EPOLLET;
-                ev.data.u64 = kev.ident;
-                epoll_ctl(kq, EPOLL_CTL_ADD, target_fd, &ev);
-                break;
-
-            case FBSD_EVFILT_TIMER: {
-                /* Create a timerfd and add it to epoll */
-                int tfd = timerfd_create(CLOCK_MONOTONIC, TFD_NONBLOCK | TFD_CLOEXEC);
-                if (tfd >= 0) {
-                    /* data is in milliseconds */
-                    long ms = kev.data > 0 ? kev.data : 1;
-                    struct itimerspec its;
-                    its.it_value.tv_sec = ms / 1000;
-                    its.it_value.tv_nsec = (ms % 1000) * 1000000;
-                    if (kev.flags & FBSD_EV_ONESHOT) {
-                        its.it_interval.tv_sec = 0;
-                        its.it_interval.tv_nsec = 0;
-                    } else {
-                        its.it_interval = its.it_value;
-                    }
-                    timerfd_settime(tfd, 0, &its, NULL);
-                    ev.events = EPOLLIN;
-                    ev.data.u64 = kev.ident;
-                    epoll_ctl(kq, EPOLL_CTL_ADD, tfd, &ev);
-
-                    kq_entry_t *ent = kq_alloc_entry();
-                    if (ent) {
-                        ent->kq_fd = kq;
-                        ent->filter = kev.filter;
-                        ent->ident = kev.ident;
-                        ent->backing_fd = tfd;
-                        ent->udata = kev.udata;
-                        ent->active = 1;
-                    }
-                }
-                break;
-            }
-
-            case FBSD_EVFILT_SIGNAL: {
-                /* Create a signalfd for this signal using raw sigset */
-                uint8_t mask[128];
-                memset(mask, 0, sizeof(mask));
-                int linux_sig = abi_translate_signal((int)kev.ident);
-                if (linux_sig > 0 && linux_sig < 1024) {
-                    mask[(linux_sig - 1) / 8] |= (uint8_t)(1 << ((linux_sig - 1) % 8));
-                }
-                int sfd = (int)syscall(SYS_signalfd4, -1, mask, (size_t)8, SFD_NONBLOCK | SFD_CLOEXEC);
-                if (sfd >= 0) {
-                    ev.events = EPOLLIN;
-                    ev.data.u64 = kev.ident;
-                    epoll_ctl(kq, EPOLL_CTL_ADD, sfd, &ev);
-
-                    kq_entry_t *ent = kq_alloc_entry();
-                    if (ent) {
-                        ent->kq_fd = kq;
-                        ent->filter = kev.filter;
-                        ent->ident = kev.ident;
-                        ent->backing_fd = sfd;
-                        ent->udata = kev.udata;
-                        ent->active = 1;
-                    }
-                }
-                break;
-            }
-
-            case FBSD_EVFILT_VNODE: {
-                /* Use inotify for vnode events */
-                int ifd = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
-                if (ifd >= 0) {
-                    /* ident is the fd; we watch with generic mask */
-                    uint32_t imask = IN_MODIFY | IN_ATTRIB | IN_DELETE_SELF |
-                                     IN_MOVE_SELF;
-                    char fdpath[64];
-                    char realpath_buf[512];
-                    snprintf(fdpath, sizeof(fdpath), "/proc/%d/fd/%lu", pid, kev.ident);
-                    ssize_t rl = readlink(fdpath, realpath_buf, sizeof(realpath_buf) - 1);
-                    if (rl > 0) {
-                        realpath_buf[rl] = '\0';
-                        inotify_add_watch(ifd, realpath_buf, imask);
-                    }
-                    ev.events = EPOLLIN;
-                    ev.data.u64 = kev.ident;
-                    epoll_ctl(kq, EPOLL_CTL_ADD, ifd, &ev);
-
-                    kq_entry_t *ent = kq_alloc_entry();
-                    if (ent) {
-                        ent->kq_fd = kq;
-                        ent->filter = kev.filter;
-                        ent->ident = kev.ident;
-                        ent->backing_fd = ifd;
-                        ent->udata = kev.udata;
-                        ent->active = 1;
-                    }
-                }
-                break;
-            }
-
-            case FBSD_EVFILT_PROC:
-                /* Process events (fork/exec/exit) — hard to emulate, skip */
-                BSD_TRACE("kevent: EVFILT_PROC not supported, ignoring");
-                break;
-
-            case FBSD_EVFILT_USER:
-                /* User-triggered events — return success for registration */
-                BSD_TRACE("kevent: EVFILT_USER registered (stub)");
-                break;
-
-            default:
-                BSD_WARN("kevent: unknown filter %d", kev.filter);
-                break;
-            }
-        }
-
-        if (kev.flags & FBSD_EV_DELETE) {
-            kq_entry_t *ent = kq_find_entry(kq, kev.filter, kev.ident);
-            if (ent) {
-                if (ent->backing_fd >= 0) {
-                    epoll_ctl(kq, EPOLL_CTL_DEL, ent->backing_fd, NULL);
-                    close(ent->backing_fd);
-                } else {
-                    epoll_ctl(kq, EPOLL_CTL_DEL, (int)kev.ident, NULL);
-                }
-                ent->active = 0;
-            } else {
-                /* Direct fd — try removing from epoll */
-                epoll_ctl(kq, EPOLL_CTL_DEL, (int)kev.ident, NULL);
-            }
-        }
-    }
-
-    /* If no event retrieval requested, we're done */
-    if (nevents <= 0) return 0;
-
-    /* Calculate timeout in milliseconds */
-    int timeout_ms = -1;  /* Default: block forever */
-    if (timeout_addr) {
-        struct timespec ts;
-        struct iovec local = { &ts, sizeof(ts) };
-        struct iovec remote = { (void *)timeout_addr, sizeof(ts) };
-        if (process_vm_readv(pid, &local, 1, &remote, 1, 0) >= 0) {
-            timeout_ms = (int)(ts.tv_sec * 1000 + ts.tv_nsec / 1000000);
-            if (timeout_ms == 0 && ts.tv_sec == 0 && ts.tv_nsec == 0)
-                timeout_ms = 0;  /* Non-blocking poll */
-        }
-    }
-
-    /* Wait for events via epoll */
-    int max_events = nevents < 32 ? nevents : 32;
-    struct epoll_event epevents[32];
-    int nready = epoll_wait(kq, epevents, max_events, timeout_ms);
-
-    if (nready < 0) {
-        if (errno == EINTR) return 0;
-        return -errno;
-    }
-
-    /* Translate epoll events back to kevent format */
-    for (int i = 0; i < nready; i++) {
-        struct fbsd_kevent kev;
-        memset(&kev, 0, sizeof(kev));
-        kev.ident = epevents[i].data.u64;
-
-        /* Find the entry to determine the filter type */
-        kq_entry_t *ent = NULL;
-        for (int j = 0; j < kq_entry_count; j++) {
-            if (kq_entries[j].active && kq_entries[j].kq_fd == kq &&
-                kq_entries[j].ident == kev.ident) {
-                ent = &kq_entries[j];
-                break;
-            }
-        }
-
-        if (ent) {
-            kev.filter = ent->filter;
-            kev.udata = ent->udata;
-            /* Drain backing fd if needed */
-            if (ent->filter == FBSD_EVFILT_TIMER && ent->backing_fd >= 0) {
-                uint64_t expirations;
-                ssize_t rv = read(ent->backing_fd, &expirations, sizeof(expirations));
-                (void)rv;
-                kev.data = (int64_t)expirations;
-            } else if (ent->filter == FBSD_EVFILT_SIGNAL && ent->backing_fd >= 0) {
-                uint8_t si_buf[128];  /* signalfd_siginfo is 128 bytes */
-                ssize_t rv = read(ent->backing_fd, si_buf, sizeof(si_buf));
-                (void)rv;
-                kev.data = 1;
-            }
-        } else {
-            /* Direct fd — guess filter from epoll events */
-            if (epevents[i].events & EPOLLIN) kev.filter = FBSD_EVFILT_READ;
-            else if (epevents[i].events & EPOLLOUT) kev.filter = FBSD_EVFILT_WRITE;
-            else kev.filter = FBSD_EVFILT_READ;
-        }
-
-        if (epevents[i].events & (EPOLLHUP | EPOLLRDHUP))
-            kev.flags |= FBSD_EV_EOF;
-        if (epevents[i].events & EPOLLERR)
-            kev.flags |= FBSD_EV_ERROR;
-
-        /* Write kevent to child's eventlist */
-        struct iovec local = { &kev, sizeof(kev) };
-        struct iovec remote = { (void *)(eventlist_addr + (uint64_t)i * sizeof(kev)),
-                                sizeof(kev) };
-        process_vm_writev(pid, &local, 1, &remote, 1, 0);
-    }
-
-    BSD_TRACE("kevent(): returning %d events", nready);
-    return nready;
-}
 
 /*
  * Capsicum emulation (security framework)
@@ -1358,23 +887,7 @@ static long emul_cap_fcntls_limit(pid_t pid, uint64_t args[6]) {
     return -ENOSYS;
 }
 
-/*
- * thr_kill - send signal to a specific thread
- * FIXED: Use child's pid, not BSDulator's getpid()!
- */
-static long emul_thr_kill(pid_t pid, uint64_t args[6]) {
-    /* thr_kill(long id, int sig) -> tgkill(tgid, tid, sig) */
-    long tid = (long)args[0];
-    int sig = (int)args[1];
-    
-    BSD_TRACE("thr_kill: child_pid=%d tid=%ld sig=%d", pid, tid, sig);
-    
-    /* Translate signal number */
-    sig = abi_translate_signal(sig);
-    
-    /* Use tgkill - send signal to specific thread in the CHILD process */
-    return syscall(SYS_tgkill, pid, tid, sig);
-}
+
 
 /*
  * clock_gettime - translate FreeBSD clock IDs to Linux
@@ -1444,236 +957,8 @@ static long emul_clock_gettime(pid_t pid, uint64_t args[6]) {
     return ret;
 }
 
-/*
- * sigprocmask - FreeBSD uses 16-byte sigset_t, Linux uses 8-byte
- * FIXED: Must read/write from CHILD's memory!
- * FIXED: Translate 'how' parameter (FreeBSD uses 1/2/3, Linux uses 0/1/2)
- */
-static long emul_sigprocmask(pid_t pid, uint64_t args[6]) {
-    int fbsd_how = (int)args[0];
-    uint64_t set_addr = args[1];     /* Pointer in CHILD's memory */
-    uint64_t oldset_addr = args[2];  /* Pointer in CHILD's memory */
-    
-    /*
-     * Translate 'how' parameter:
-     * FreeBSD: SIG_BLOCK=1, SIG_UNBLOCK=2, SIG_SETMASK=3
-     * Linux:   SIG_BLOCK=0, SIG_UNBLOCK=1, SIG_SETMASK=2
-     */
-    int linux_how;
-    if (fbsd_how >= 1 && fbsd_how <= 3) {
-        linux_how = fbsd_how - 1;
-    } else {
-        BSD_ERROR("sigprocmask: invalid how=%d", fbsd_how);
-        return -EINVAL;
-    }
-    
-    BSD_TRACE("sigprocmask: fbsd_how=%d -> linux_how=%d set=0x%lx oldset=0x%lx", 
-              fbsd_how, linux_how, set_addr, oldset_addr);
-    
-    /* FreeBSD sigset_t is 16 bytes (128 bits), Linux is 8 bytes (64 bits) */
-    uint64_t fbsd_set[2] = {0, 0};
-    uint64_t linux_set = 0;
-    uint64_t linux_oldset = 0;
-    
-    /* Read set from child's memory if provided */
-    if (set_addr != 0) {
-        struct iovec local_iov = { fbsd_set, sizeof(fbsd_set) };
-        struct iovec remote_iov = { (void *)set_addr, sizeof(fbsd_set) };
-        
-        ssize_t nread = process_vm_readv(pid, &local_iov, 1, &remote_iov, 1, 0);
-        if (nread < 0) {
-            /* Fallback to ptrace */
-            fbsd_set[0] = ptrace(PTRACE_PEEKDATA, pid, set_addr, NULL);
-            fbsd_set[1] = ptrace(PTRACE_PEEKDATA, pid, set_addr + 8, NULL);
-        }
-        linux_set = fbsd_set[0];  /* Use first 64 bits */
-    }
-    
-    /* Call Linux sigprocmask with TRANSLATED how value */
-    long ret = syscall(SYS_rt_sigprocmask, linux_how, 
-                       set_addr ? &linux_set : NULL, 
-                       oldset_addr ? &linux_oldset : NULL, 
-                       sizeof(linux_set));
-    
-    /* Write oldset to child's memory if requested */
-    if (ret == 0 && oldset_addr != 0) {
-        uint64_t fbsd_oldset[2] = { linux_oldset, 0 };
-        
-        struct iovec local_iov = { fbsd_oldset, sizeof(fbsd_oldset) };
-        struct iovec remote_iov = { (void *)oldset_addr, sizeof(fbsd_oldset) };
-        
-        ssize_t written = process_vm_writev(pid, &local_iov, 1, &remote_iov, 1, 0);
-        if (written < 0) {
-            /* Fallback to ptrace */
-            ptrace(PTRACE_POKEDATA, pid, oldset_addr, fbsd_oldset[0]);
-            ptrace(PTRACE_POKEDATA, pid, oldset_addr + 8, fbsd_oldset[1]);
-        }
-    }
-    
-    return ret;
-}
 
-/*
- * sigaction - FreeBSD struct sigaction differs from Linux
- */
-static long emul_sigaction(pid_t pid, uint64_t args[6]) {
-    int sig = (int)args[0];
-    uint64_t act_addr = args[1];     /* FreeBSD sigaction in child's memory */
-    uint64_t oldact_addr = args[2];  /* FreeBSD sigaction in child's memory */
-    
-    /* Translate signal number */
-    /* SIGTHR (32) is FreeBSD threading signal - stub it */
-    if (sig == 32) {
-        BSD_TRACE("sigaction: SIGTHR stubbed");
-        return 0;
-    }
-    /* SIGINFO (29) has no Linux equivalent - stub it */
-    if (sig == 29) {
-        BSD_TRACE("sigaction: SIGINFO stubbed (no Linux equivalent)");
-        return 0;
-    }
-    /* SIGEMT (7) has no Linux equivalent - stub it */
-    if (sig == 7) {
-        BSD_TRACE("sigaction: SIGEMT stubbed (no Linux equivalent)");
-        return 0;
-    }
-    
-    int linux_sig = abi_translate_signal(sig);
-    BSD_TRACE("sigaction: sig=%d -> linux_sig=%d", sig, linux_sig);
-    
-    /*
-     * FreeBSD and Linux sigaction structures are different:
-     * FreeBSD: { handler(8), flags(4), mask(16) } = 28 bytes
-     * Linux:   { handler(8), flags(8), restorer(8), mask(128) } = 152 bytes
-     * 
-     * We need to translate between them properly.
-     */
-    
-    struct {
-        uint64_t sa_handler;
-        uint64_t sa_flags;
-        void (*sa_restorer)(void);
-        uint64_t sa_mask[16];  /* 128 bytes for 1024 signals */
-    } linux_act, linux_oldact;
-    
-    memset(&linux_act, 0, sizeof(linux_act));
-    memset(&linux_oldact, 0, sizeof(linux_oldact));
-    
-    if (act_addr) {
-        /* Read FreeBSD sigaction from child memory */
-        uint8_t fbsd_act[32];
-        struct iovec local = { fbsd_act, sizeof(fbsd_act) };
-        struct iovec remote = { (void *)act_addr, sizeof(fbsd_act) };
-        if (process_vm_readv(pid, &local, 1, &remote, 1, 0) > 0) {
-            /* FreeBSD layout: handler(8) + flags(4) + mask(16) */
-            memcpy(&linux_act.sa_handler, fbsd_act, 8);
-            uint32_t fbsd_flags;
-            memcpy(&fbsd_flags, fbsd_act + 8, 4);
-            linux_act.sa_flags = fbsd_flags;  /* Flags are mostly compatible */
-            /* Copy first 16 bytes of mask (128 signals) */
-            memcpy(&linux_act.sa_mask, fbsd_act + 12, 16);
-            BSD_TRACE("sigaction: read fbsd act: handler=0x%lx flags=0x%x",
-                      linux_act.sa_handler, fbsd_flags);
-        } else {
-            BSD_WARN("sigaction: failed to read act from child");
-        }
-    }
-    
-    long ret = syscall(SYS_rt_sigaction, linux_sig, 
-                       act_addr ? &linux_act : NULL,
-                       oldact_addr ? &linux_oldact : NULL,
-                       8);  /* Linux expects 8 bytes (64 signals) for sigset size */
-    
-    BSD_TRACE("sigaction: rt_sigaction returned %ld", ret);
-    
-    if (ret == 0 && oldact_addr) {
-        /* Write back FreeBSD sigaction to child memory */
-        uint8_t fbsd_oldact[32];
-        memset(fbsd_oldact, 0, sizeof(fbsd_oldact));
-        memcpy(fbsd_oldact, &linux_oldact.sa_handler, 8);
-        uint32_t fbsd_flags = (uint32_t)linux_oldact.sa_flags;
-        memcpy(fbsd_oldact + 8, &fbsd_flags, 4);
-        memcpy(fbsd_oldact + 12, &linux_oldact.sa_mask, 16);
-        
-        struct iovec local = { fbsd_oldact, sizeof(fbsd_oldact) };
-        struct iovec remote = { (void *)oldact_addr, sizeof(fbsd_oldact) };
-        process_vm_writev(pid, &local, 1, &remote, 1, 0);
-    }
-    
-    return ret;
-}
 
-/*
- * sigfastblock - fast signal blocking for userspace threading
- * FreeBSD: int sigfastblock(int cmd, void *ptr)
- */
-/*
- * sigfastblock commands
- */
-#define SIGFASTBLOCK_SETPTR   1
-#define SIGFASTBLOCK_UNBLOCK  2
-#define SIGFASTBLOCK_UNSETPTR 3
-
-/* Per-process sigfastblock pointer tracking */
-static uint64_t sigfastblock_ptr_addr = 0;
-
-static long emul_sigfastblock(pid_t pid, uint64_t args[6]) {
-    int cmd = (int)args[0];
-    uint64_t ptr = args[1];
-
-    BSD_TRACE("sigfastblock: cmd=%d ptr=0x%lx", cmd, ptr);
-
-    switch (cmd) {
-    case SIGFASTBLOCK_SETPTR:
-        /* Record the address of the fast-block counter in the child */
-        sigfastblock_ptr_addr = ptr;
-        BSD_TRACE("sigfastblock: SETPTR -> 0x%lx", ptr);
-        return 0;
-
-    case SIGFASTBLOCK_UNBLOCK:
-        /* Deliver any pending signals. Check if the block counter is now 0 */
-        if (sigfastblock_ptr_addr) {
-            uint32_t block_val = 0;
-            struct iovec local = { &block_val, sizeof(block_val) };
-            struct iovec remote = { (void *)sigfastblock_ptr_addr, sizeof(block_val) };
-            if (process_vm_readv(pid, &local, 1, &remote, 1, 0) >= 0) {
-                BSD_TRACE("sigfastblock: UNBLOCK block_val=%u", block_val);
-                /* If block counter is 0, signals are now unblocked.
-                 * We rely on Linux's normal signal delivery. */
-            }
-        }
-        return 0;
-
-    case SIGFASTBLOCK_UNSETPTR:
-        /* Remove the pointer */
-        sigfastblock_ptr_addr = 0;
-        return 0;
-
-    default:
-        BSD_WARN("sigfastblock: unknown cmd=%d", cmd);
-        return 0;
-    }
-}
-
-/*
- * getcontext - get user context
- * FreeBSD: int getcontext(ucontext_t *ucp)
- */
-static long emul_getcontext(pid_t pid, uint64_t args[6]) {
-    (void)pid;
-    
-    uint64_t ucp_addr = args[0];
-    
-    BSD_TRACE("getcontext: ucp=0x%lx (stub)", ucp_addr);
-    
-    /*
-     * getcontext saves the current context for later use with setcontext.
-     * This is complex to implement properly as it needs to save all registers.
-     * For now, just return success - this is used for setjmp/longjmp style code
-     * which may still work if not actually used.
-     */
-    return 0;
-}
 
 /*
  * cpuset_getaffinity - get CPU affinity
@@ -1691,31 +976,20 @@ static long emul_cpuset_getaffinity(pid_t pid, uint64_t args[6]) {
     
     BSD_TRACE("cpuset_getaffinity: setsize=%zu mask=0x%lx", setsize, mask_addr);
     
+    /* FreeBSD refuses sets larger than CPU_MAXSIZE (1024 bits): the size
+     * is the program's, and the tracer's work must not be */
+    if (setsize > 128) return -ERANGE;
     if (mask_addr != 0 && setsize >= sizeof(uint64_t)) {
-        /* Set all CPUs as available (up to 64) */
-        uint64_t mask = 0xFFFFFFFFFFFFFFFFULL;
-        
-        /* Write to CHILD's memory */
-        struct iovec local_iov = { &mask, sizeof(mask) };
-        struct iovec remote_iov = { (void *)mask_addr, sizeof(mask) };
-        
-        ssize_t written = process_vm_writev(pid, &local_iov, 1, &remote_iov, 1, 0);
-        if (written < 0) {
-            /* Fallback to ptrace */
-            ptrace(PTRACE_POKEDATA, pid, mask_addr, mask);
-        }
-        
-        /* If setsize > 8, zero out the rest */
-        if (setsize > sizeof(uint64_t)) {
-            uint64_t zero = 0;
-            for (size_t i = sizeof(uint64_t); i < setsize; i += sizeof(uint64_t)) {
-                struct iovec local_z = { &zero, sizeof(zero) };
-                struct iovec remote_z = { (void *)(mask_addr + i), sizeof(zero) };
-                process_vm_writev(pid, &local_z, 1, &remote_z, 1, 0);
-            }
-        }
+        /* All CPUs available (up to 64), the rest of the set zero */
+        uint8_t set[128];
+        memset(set, 0, sizeof(set));
+        memset(set, 0xff, sizeof(uint64_t));
+        struct iovec local_iov = { set, setsize };
+        struct iovec remote_iov = { (void *)mask_addr, setsize };
+        if (process_vm_writev(pid, &local_iov, 1, &remote_iov, 1, 0) != (ssize_t)setsize)
+            return -EFAULT;
     }
-    
+
     return 0;
 }
 
@@ -1843,7 +1117,13 @@ static long emul_sysarch(pid_t pid, uint64_t args[6]) {
  * FreeBSD: long lpathconf(const char *path, int name)
  */
 
-/* FreeBSD pathconf names - map to Linux equivalents */
+/*
+ * FreeBSD pathconf names (sys/unistd.h) as Linux ones. The numbering
+ * differs from 1 on (FreeBSD _PC_LINK_MAX is 1, Linux's is 0), so no name
+ * passes through as it is. -1: no Linux equivalent, which FreeBSD reports
+ * as EINVAL, as it does for a name a file system does not support
+ * (_PC_ACL_*, _PC_MIN_HOLE_SIZE, ...).
+ */
 static int translate_pathconf_name(int fbsd_name) {
     switch (fbsd_name) {
         case 1:  return _PC_LINK_MAX;
@@ -1855,32 +1135,80 @@ static int translate_pathconf_name(int fbsd_name) {
         case 7:  return _PC_CHOWN_RESTRICTED;
         case 8:  return _PC_NO_TRUNC;
         case 9:  return _PC_VDISABLE;
-        case 14: return _PC_FILESIZEBITS;
-        case 15: return _PC_SYMLINK_MAX;
-        default: return fbsd_name;  /* Try direct mapping */
+        case 10: return _PC_ALLOC_SIZE_MIN;
+        case 12: return _PC_FILESIZEBITS;
+        case 14: return _PC_REC_INCR_XFER_SIZE;
+        case 15: return _PC_REC_MAX_XFER_SIZE;
+        case 16: return _PC_REC_MIN_XFER_SIZE;
+        case 17: return _PC_REC_XFER_ALIGN;
+        case 18: return _PC_SYMLINK_MAX;
+        case 53: return _PC_ASYNC_IO;
+        case 54: return _PC_PRIO_IO;
+        case 55: return _PC_SYNC_IO;
+        default: return -1;
     }
+}
+
+/*
+ * A pathconf result for the program. -1 with errno unchanged means "no
+ * limit" (glibc says so for _PC_REC_MAX_XFER_SIZE), and FreeBSD returns it
+ * as a successful -1: libarchive reads a 0 there as a 0-byte read buffer
+ * and archives every file as zeros. errno must be 0 before the call.
+ */
+static long pathconf_result(long ret, int err) {
+    if (ret != -1) return ret;
+    return err == 0 ? SYSCALL_RET_MINUS_ONE : -err;
+}
+
+/*
+ * A path the program passed, as a path the tracer can use to reach the
+ * same file: under /proc/<pid>/root or /proc/<pid>/cwd, so it resolves in
+ * the program's view of the filesystem, not the tracer's.
+ */
+static int tracee_path(pid_t pid, uint64_t addr, char *out, size_t sz) {
+    char p[1024];
+    if (interceptor_read_string(pid, p, (const void *)addr, sizeof(p)) < 0) return -1;
+    int n = snprintf(out, sz, "/proc/%d/%s/%s", (int)pid, p[0] == '/' ? "root" : "cwd",
+                     p[0] == '/' ? p + 1 : p);
+    return n < 0 || (size_t)n >= sz ? -1 : 0;
 }
 
 static long emul_pathconf(pid_t pid, uint64_t args[6]) {
     uint64_t path_addr = args[0];
     int name = (int)args[1];
     
-    /* Read path from child's memory */
-    char path[1024];
-    size_t i;
-    for (i = 0; i < sizeof(path) - 1; i++) {
-        long word = ptrace(PTRACE_PEEKDATA, pid, path_addr + i, NULL);
-        path[i] = (char)(word & 0xFF);
-        if (path[i] == '\0') break;
-    }
-    path[sizeof(path) - 1] = '\0';
+    /* The program's path, seen from its own root and working directory */
+    char path[1100];
+    if (tracee_path(pid, path_addr, path, sizeof(path)) < 0) return -EFAULT;
     
     int linux_name = translate_pathconf_name(name);
     BSD_TRACE("pathconf: path=%s name=%d->%d", path, name, linux_name);
+    if (linux_name < 0) return -EINVAL;
     
+    errno = 0;
     long ret = pathconf(path, linux_name);
-    if (ret < 0) return -errno;
-    return ret;
+    return pathconf_result(ret, errno);
+}
+
+/*
+ * The program's fd as an fd of ours. pidfd_getfd duplicates it (same open
+ * file) and needs only ptrace access to the program; reopening
+ * /proc/<pid>/fd/N checks the file's permissions as the tracer, which,
+ * running unprivileged in a container, cannot open a pipe or terminal
+ * that belongs to host root. Returns the fd or -1 with errno.
+ */
+static int tracee_fd(pid_t pid, int fd, int reopen_flags) {
+    int pfd = (int)syscall(434 /* pidfd_open */, pid, 0);
+    if (pfd >= 0) {
+        int dup_fd = (int)syscall(438 /* pidfd_getfd */, pfd, fd, 0);
+        int e = errno;
+        close(pfd);
+        if (dup_fd >= 0) return dup_fd;
+        if (e == EBADF) { errno = EBADF; return -1; }
+    }
+    char proc_path[64];
+    snprintf(proc_path, sizeof(proc_path), "/proc/%d/fd/%d", pid, fd);
+    return open(proc_path, reopen_flags | O_CLOEXEC);
 }
 
 static long emul_fpathconf(pid_t pid, uint64_t args[6]) {
@@ -1893,59 +1221,55 @@ static long emul_fpathconf(pid_t pid, uint64_t args[6]) {
     
     int linux_name = translate_pathconf_name(name);
     BSD_TRACE("fpathconf: fd=%d name=%d->%d", fd, name, linux_name);
+    if (linux_name < 0) return -EINVAL;
     
-    /* Open the child's fd via /proc and call fpathconf on that */
-    int our_fd = open(proc_path, O_RDONLY);
+    /* The child's fd, and fpathconf on that */
+    int our_fd = tracee_fd(pid, fd, O_RDONLY);
     if (our_fd < 0) {
         BSD_WARN("fpathconf: failed to open %s: %s", proc_path, strerror(errno));
         return -errno;
     }
     
+    errno = 0;
     long ret = fpathconf(our_fd, linux_name);
     int saved_errno = errno;
     close(our_fd);
     
-    if (ret < 0) {
+    if (ret == -1 && saved_errno != 0)
         BSD_WARN("fpathconf: fpathconf failed: %s", strerror(saved_errno));
-        return -saved_errno;
-    }
-    BSD_TRACE("fpathconf: returning %ld", ret);
-    return ret;
+    else
+        BSD_TRACE("fpathconf: returning %ld", ret);
+    return pathconf_result(ret, saved_errno);
 }
 
 static long emul_lpathconf(pid_t pid, uint64_t args[6]) {
     uint64_t path_addr = args[0];
     int name = (int)args[1];
     
-    /* Read path from child's memory */
-    char path[1024];
-    size_t i;
-    for (i = 0; i < sizeof(path) - 1; i++) {
-        long word = ptrace(PTRACE_PEEKDATA, pid, path_addr + i, NULL);
-        path[i] = (char)(word & 0xFF);
-        if (path[i] == '\0') break;
-    }
-    path[sizeof(path) - 1] = '\0';
+    /* The program's path, seen from its own root and working directory */
+    char path[1100];
+    if (tracee_path(pid, path_addr, path, sizeof(path)) < 0) return -EFAULT;
     
     int linux_name = translate_pathconf_name(name);
     BSD_TRACE("lpathconf: path=%s name=%d->%d", path, name, linux_name);
+    if (linux_name < 0) return -EINVAL;
     
     /* lpathconf doesn't follow symlinks - use lstat to check, then pathconf */
     /* Linux doesn't have lpathconf, so we open with O_NOFOLLOW|O_PATH and use fpathconf */
     int fd = open(path, O_PATH | O_NOFOLLOW);
     if (fd < 0) {
         /* If O_NOFOLLOW fails on symlink, that's expected - just use pathconf */
+        errno = 0;
         long ret = pathconf(path, linux_name);
-        if (ret < 0) return -errno;
-        return ret;
+        return pathconf_result(ret, errno);
     }
     
+    errno = 0;
     long ret = fpathconf(fd, linux_name);
     int saved_errno = errno;
     close(fd);
     
-    if (ret < 0) return -saved_errno;
-    return ret;
+    return pathconf_result(ret, saved_errno);
 }
 
 /*
@@ -2140,23 +1464,65 @@ struct fbsd_termios {
     uint32_t c_ospeed;     /* output speed */
 };
 
+#define FBSD_FIOCLEX       0x20006601  /* Set close-on-exec */
+#define FBSD_FIONCLEX      0x20006602  /* Clear close-on-exec */
+#define FBSD_FIODTYPE      0x4004667a  /* Get device type (D_TAPE, D_DISK, ...) */
+#define LINUX_FIOCLEX      0x5451
+#define LINUX_FIONCLEX     0x5450
+
 static long emul_ioctl(pid_t pid, uint64_t args[6]) {
     int fd = (int)args[0];
     unsigned long request = args[1];
     uint64_t argp = args[2];
-    
+
+    /*
+     * Requests whose argument has the same layout on both systems run in
+     * the program itself with the Linux request number. Running them on a
+     * descriptor reopened through /proc (below) fails for sockets (ENXIO)
+     * and would change a different open file, not the program's.
+     */
+    unsigned long linux_req = 0;
+    switch (request) {
+        case FBSD_FIONBIO:     linux_req = LINUX_FIONBIO; break;
+        case FBSD_FIONREAD:    linux_req = LINUX_FIONREAD; break;
+        case FBSD_FIOASYNC:    linux_req = LINUX_FIOASYNC; break;
+        case FBSD_FIOCLEX:     linux_req = LINUX_FIOCLEX; break;
+        case FBSD_FIONCLEX:    linux_req = LINUX_FIONCLEX; break;
+        case FBSD_TIOCGWINSZ:  linux_req = LINUX_TIOCGWINSZ; break;
+        case FBSD_TIOCSWINSZ:  linux_req = LINUX_TIOCSWINSZ; break;
+        case FBSD_TIOCGPGRP:   linux_req = LINUX_TIOCGPGRP; break;
+        case FBSD_TIOCSPGRP:   linux_req = LINUX_TIOCSPGRP; break;
+        case FBSD_TIOCNOTTY:   linux_req = LINUX_TIOCNOTTY; break;
+        case FBSD_TIOCSCTTY:   linux_req = LINUX_TIOCSCTTY; break;
+        default: break;
+    }
+    if (linux_req) {
+        args[1] = linux_req;
+        return -EAGAIN;  /* run Linux ioctl in the program */
+    }
+
+    if (request == FBSD_FIODTYPE) {
+        /* No Linux equivalent: report a plain character device (dd(1)
+         * uses this to detect tapes and disks). */
+        int32_t type = 0;
+        struct iovec local = { &type, sizeof(type) };
+        struct iovec remote = { (void *)argp, sizeof(type) };
+        if (!argp || process_vm_writev(pid, &local, 1, &remote, 1, 0) < 0) return -EFAULT;
+        return 0;
+    }
+
     /* Access child's fd via /proc */
     char proc_path[64];
     snprintf(proc_path, sizeof(proc_path), "/proc/%d/fd/%d", pid, fd);
     
-    int our_fd = open(proc_path, O_RDWR | O_NOCTTY);
-    if (our_fd < 0) {
+    int our_fd = tracee_fd(pid, fd, O_RDWR | O_NOCTTY);
+    if (our_fd < 0 && errno != EBADF) {
         /* Try read-only */
-        our_fd = open(proc_path, O_RDONLY);
-        if (our_fd < 0) {
-            BSD_WARN("ioctl: failed to open %s: %s", proc_path, strerror(errno));
-            return -errno;
-        }
+        our_fd = open(proc_path, O_RDONLY | O_CLOEXEC);
+    }
+    if (our_fd < 0) {
+        BSD_WARN("ioctl: failed to get %s: %s", proc_path, strerror(errno));
+        return -errno;
     }
     
     long ret = 0;
@@ -2342,11 +1708,89 @@ static long emul_ioctl(pid_t pid, uint64_t args[6]) {
  * __realpathat - resolve pathname relative to directory fd
  * int __realpathat(int fd, const char *path, char *buf, size_t size, int flags)
  */
+/* Host path of a /proc/<pid>/... link, or "" */
+static void proc_link(pid_t pid, const char *what, char *out, size_t sz) {
+    char l[64];
+    snprintf(l, sizeof(l), "/proc/%d/%s", (int)pid, what);
+    ssize_t n = readlink(l, out, sz - 1);
+    out[n > 0 ? n : 0] = '\0';
+}
+
+/* Strip prefix root (a host directory) from host path p: "" -> "/" */
+static const char *under_root(const char *p, const char *rootdir) {
+    size_t rl = strlen(rootdir);
+    if (rl <= 1) return p;
+    if (strncmp(p, rootdir, rl) == 0 && (p[rl] == '/' || p[rl] == '\0'))
+        return p[rl] ? p + rl : "/";
+    return NULL;
+}
+
 static long emul_realpathat(pid_t pid, uint64_t args[6]) {
-    (void)pid;
-    int fd = (int)args[0];
-    /* For now, return success with empty buffer - most uses are optional */
-    BSD_TRACE("__realpathat: fd=%d (stub - returning success)", fd);
+    /* __realpathat(fd, path, buf, size, flags): canonical absolute path
+     * as the process sees it (inside its jail) */
+    int dfd = (int)args[0];
+    char path[4096], rootdir[4096], base[4096], absp[8192], host[4096];
+    if (interceptor_read_string(pid, path, (const void *)args[1], sizeof(path)) <= 0) return -EFAULT;
+    if (!path[0]) return -ENOENT;
+
+    proc_link(pid, "root", rootdir, sizeof(rootdir));
+    if (!rootdir[0]) strcpy(rootdir, "/");
+
+    if (path[0] == '/') {
+        snprintf(absp, sizeof(absp), "%s", path);
+    } else {
+        char what[32];
+        if (dfd == -100) snprintf(what, sizeof(what), "cwd");
+        else snprintf(what, sizeof(what), "fd/%d", dfd);
+        proc_link(pid, what, base, sizeof(base));
+        const char *b = under_root(base, rootdir);
+        if (!b) return -ENOENT;
+        snprintf(absp, sizeof(absp), "%s/%s", strcmp(b, "/") ? b : "", path);
+    }
+
+    /* Outside a jail, FreeBSD paths mean the FreeBSD root when it has them */
+    const char *froot = bsdulator_get_freebsd_root();
+    char fabs[4096] = "";
+    if (!jail_proc_own_root(pid) && froot && froot[0] && realpath(froot, fabs)) {
+        char cand[sizeof(fabs) + sizeof(absp)];
+        snprintf(cand, sizeof(cand), "%s%s", fabs, absp);
+        size_t clen = strlen(cand);
+        if (clen < sizeof(absp) && access(cand, F_OK) == 0) {
+            memcpy(absp, cand, clen + 1);
+            snprintf(rootdir, sizeof(rootdir), "%s", fabs);
+        }
+    }
+
+    char rl[64];
+    snprintf(rl, sizeof(rl), "/proc/%d/root", (int)pid);
+    int rfd = open(strcmp(rootdir, "/") && !jail_proc_own_root(pid) ? rootdir : rl,
+                   O_PATH | O_DIRECTORY | O_CLOEXEC);
+    if (rfd < 0) return -errno;
+    const char *rel = absp;
+    if (!jail_proc_own_root(pid) && strcmp(rootdir, "/")) {
+        const char *u = under_root(absp, rootdir);
+        if (u) rel = u;
+    }
+    struct { uint64_t flags, mode, resolve; } how = { O_PATH | O_CLOEXEC, 0, 0x10 /* RESOLVE_IN_ROOT */ };
+    int fd = (int)syscall(437 /* openat2 */, rfd, rel, &how, sizeof(how));
+    if (fd < 0 && errno == ENOSYS) fd = openat(rfd, rel[0] == '/' ? rel + 1 : rel, O_PATH | O_CLOEXEC);
+    int err = errno;
+    close(rfd);
+    if (fd < 0) return -err;
+
+    char self[64];
+    snprintf(self, sizeof(self), "/proc/self/fd/%d", fd);
+    ssize_t n = readlink(self, host, sizeof(host) - 1);
+    close(fd);
+    if (n <= 0) return -ENOENT;
+    host[n] = '\0';
+    const char *res = under_root(host, rootdir);
+    if (!res) res = host;
+    size_t len = strlen(res) + 1;
+    if (len > (size_t)args[3]) return -ENAMETOOLONG;
+    struct iovec lv = { (void *)res, len };
+    struct iovec rv = { (void *)args[2], len };
+    if (process_vm_writev(pid, &lv, 1, &rv, 1, 0) < 0) return -EFAULT;
     return 0;
 }
 
@@ -2390,181 +1834,112 @@ static long emul_credsync(pid_t pid, uint64_t args[6]) {
  */
 
 /*
- * connect - translate FreeBSD sockaddr to Linux format
- * int connect(int sockfd, const struct sockaddr *addr, socklen_t addrlen)
- * 
- * IMPORTANT: We can't call connect() from BSDulator - the fd belongs to the child!
- * Instead, we translate the sockaddr in the child's memory and let the syscall proceed.
+ * Copy the FreeBSD sockaddr at addr to a Linux one below the process's
+ * stack and return its address (0 on error). The program's own structure
+ * is left untouched: programs keep it (nginx compares its listening
+ * addresses on reload), so converting it in place corrupted it.
+ */
+static uint64_t sockaddr_in_to_linux(pid_t pid, uint64_t addr, socklen_t addrlen) {
+    uint8_t f[128], l[128];
+    if (addrlen > sizeof(f)) addrlen = sizeof(f);
+    struct iovec local = { f, addrlen };
+    struct iovec remote = { (void *)addr, addrlen };
+    /* All of it: a short read would pass on tracer stack */
+    if (addrlen < 2 || process_vm_readv(pid, &local, 1, &remote, 1, 0) != (ssize_t)addrlen) return 0;
+
+    memset(l, 0, sizeof(l));
+    uint16_t fam = f[1] == 28 ? 10 : f[1];  /* AF_INET6: FreeBSD 28, Linux 10 */
+    memcpy(l, &fam, 2);
+    memcpy(l + 2, f + 2, addrlen - 2);
+
+    struct user_regs_struct r;
+    if (ptrace(PTRACE_GETREGS, pid, NULL, &r) < 0) return 0;
+    uint64_t dst = (r.rsp - 1536 - sizeof(l)) & ~15ULL;  /* below the red zone */
+    struct iovec lw = { l, addrlen };
+    struct iovec rw = { (void *)dst, addrlen };
+    if (process_vm_writev(pid, &lw, 1, &rw, 1, 0) < 0) return 0;
+    return dst;
+}
+
+/*
+ * connect(s, addr, addrlen), bind(s, addr, addrlen),
+ * sendto(s, buf, len, flags, addr, addrlen): pass a Linux copy of addr,
+ * then run the syscall in the program (-EAGAIN).
  */
 static long emul_connect(pid_t pid, uint64_t args[6]) {
-    int sockfd = (int)args[0];
-    uint64_t addr = args[1];
-    socklen_t addrlen = (socklen_t)args[2];
-    
-    BSD_TRACE("connect: fd=%d addr=0x%lx addrlen=%d", sockfd, addr, addrlen);
-    
-    if (addr == 0 || addrlen == 0) {
-        /* No address - execute syscall directly in child */
-        return -EAGAIN;  /* Special: tell interceptor to execute syscall normally */
+    if (args[1] && args[2]) {
+        uint64_t a = sockaddr_in_to_linux(pid, args[1], (socklen_t)args[2]);
+        if (!a) return -EFAULT;
+        args[1] = a;
     }
-    
-    /* Read FreeBSD sockaddr from child's memory */
-    uint8_t fbsd_buf[128];
-    if (addrlen > sizeof(fbsd_buf)) addrlen = sizeof(fbsd_buf);
-    
-    struct iovec local = { fbsd_buf, addrlen };
-    struct iovec remote = { (void *)addr, addrlen };
-    
-    if (process_vm_readv(pid, &local, 1, &remote, 1, 0) < 0) {
-        BSD_WARN("connect: failed to read sockaddr from child");
-        return -EFAULT;
-    }
-    
-    /* FreeBSD sockaddr: byte 0 = len, byte 1 = family */
-    uint8_t fbsd_len = fbsd_buf[0];
-    uint8_t fbsd_family = fbsd_buf[1];
-    
-    BSD_TRACE("connect: fbsd_len=%d fbsd_family=%d", fbsd_len, fbsd_family);
-    
-    /* Convert to Linux format in-place:
-     * Linux sa_family is 16-bit at offset 0, so we need to shift things
-     * 
-     * FreeBSD: [len][family][port_hi][port_lo][addr...]  
-     * Linux:   [family_lo][family_hi][port_hi][port_lo][addr...]
-     * 
-     * Since family fits in 8 bits and Linux is little-endian:
-     * Linux: [family][0][port_hi][port_lo][addr...]
-     */
-    uint8_t linux_buf[128];
-    memset(linux_buf, 0, addrlen);
-    
-    /* Set Linux sa_family (16-bit, little-endian) */
-    linux_buf[0] = fbsd_family;  /* Low byte = family */
-    linux_buf[1] = 0;            /* High byte = 0 */
-    
-    /* Copy port and address data (starting at offset 2 in both) */
-    if (addrlen > 2) {
-        memcpy(linux_buf + 2, fbsd_buf + 2, addrlen - 2);
-    }
-    
-    /* Write translated sockaddr back to child's memory */
-    struct iovec local_w = { linux_buf, addrlen };
-    struct iovec remote_w = { (void *)addr, addrlen };
-    
-    if (process_vm_writev(pid, &local_w, 1, &remote_w, 1, 0) < 0) {
-        BSD_WARN("connect: failed to write translated sockaddr");
-        return -EFAULT;
-    }
-    
-    BSD_TRACE("connect: translated sockaddr, family=%d", fbsd_family);
-    
-    /* Return -EAGAIN to tell interceptor to execute the syscall normally.
-     * The child's sockaddr has been translated in-place. */
     return -EAGAIN;
 }
 
-/*
- * bind - translate FreeBSD sockaddr to Linux format
- * int bind(int sockfd, const struct sockaddr *addr, socklen_t addrlen)
- * 
- * Same approach as connect: translate sockaddr in child's memory, then let syscall proceed.
- */
 static long emul_bind(pid_t pid, uint64_t args[6]) {
-    int sockfd = (int)args[0];
-    uint64_t addr = args[1];
-    socklen_t addrlen = (socklen_t)args[2];
-    
-    BSD_TRACE("bind: fd=%d addr=0x%lx addrlen=%d", sockfd, addr, addrlen);
-    
-    if (addr == 0 || addrlen == 0) {
-        return -EAGAIN;  /* Execute syscall normally */
-    }
-    
-    /* Read FreeBSD sockaddr from child's memory */
-    uint8_t fbsd_buf[128];
-    if (addrlen > sizeof(fbsd_buf)) addrlen = sizeof(fbsd_buf);
-    
-    struct iovec local = { fbsd_buf, addrlen };
-    struct iovec remote = { (void *)addr, addrlen };
-    
-    if (process_vm_readv(pid, &local, 1, &remote, 1, 0) < 0) {
-        return -EFAULT;
-    }
-    
-    uint8_t fbsd_family = fbsd_buf[1];
-    
-    /* Convert to Linux format */
-    uint8_t linux_buf[128];
-    memset(linux_buf, 0, addrlen);
-    linux_buf[0] = fbsd_family;
-    linux_buf[1] = 0;
-    if (addrlen > 2) {
-        memcpy(linux_buf + 2, fbsd_buf + 2, addrlen - 2);
-    }
-    
-    /* Write back to child's memory */
-    struct iovec local_w = { linux_buf, addrlen };
-    struct iovec remote_w = { (void *)addr, addrlen };
-    
-    if (process_vm_writev(pid, &local_w, 1, &remote_w, 1, 0) < 0) {
-        return -EFAULT;
-    }
-    
-    BSD_TRACE("bind: translated sockaddr, family=%d", fbsd_family);
-    return -EAGAIN;  /* Execute syscall normally */
+    return emul_connect(pid, args);
 }
 
 /*
- * sendto - translate FreeBSD sockaddr to Linux format
- * ssize_t sendto(int sockfd, const void *buf, size_t len, int flags,
- *                const struct sockaddr *dest_addr, socklen_t addrlen)
- * 
- * Same approach: translate sockaddr in child's memory, then let syscall proceed.
+ * A Linux copy of a FreeBSD timespec[2] (utimensat/futimens): the layout
+ * matches, the UTIME_NOW and UTIME_OMIT markers in tv_nsec do not.
+ * Written below the program's red zone; returns its address, 0 on fault.
  */
+static uint64_t utimes_to_linux(pid_t pid, uint64_t addr) {
+    int64_t ts[4];
+    struct iovec local = { ts, sizeof(ts) };
+    struct iovec remote = { (void *)addr, sizeof(ts) };
+    if (process_vm_readv(pid, &local, 1, &remote, 1, 0) != (ssize_t)sizeof(ts)) return 0;
+    ts[1] = abi_utime_nsec_to_linux(ts[1]);
+    ts[3] = abi_utime_nsec_to_linux(ts[3]);
+    struct user_regs_struct r;
+    if (ptrace(PTRACE_GETREGS, pid, NULL, &r) < 0) return 0;
+    uint64_t dst = (r.rsp - 1536 - 64) & ~15ULL;  /* below the red zone */
+    struct iovec lw = { ts, sizeof(ts) };
+    struct iovec rw = { (void *)dst, sizeof(ts) };
+    if (process_vm_writev(pid, &lw, 1, &rw, 1, 0) != (ssize_t)sizeof(ts)) return 0;
+    return dst;
+}
+
+/* utimensat(fd, path, times, flag) */
+static long emul_utimensat(pid_t pid, uint64_t args[6]) {
+    args[3] = (uint64_t)(unsigned int)abi_translate_at_flags((int)args[3]);
+    if (args[2]) {
+        uint64_t t = utimes_to_linux(pid, args[2]);
+        if (!t) return -EFAULT;
+        args[2] = t;
+    }
+    return -EAGAIN;
+}
+
+/* futimens(fd, times) -> utimensat(fd, NULL, times, 0) */
+static long emul_futimens(pid_t pid, uint64_t args[6]) {
+    uint64_t times = args[1];
+    args[1] = 0;
+    args[2] = 0;
+    args[3] = 0;
+    if (times) {
+        args[2] = utimes_to_linux(pid, times);
+        if (!args[2]) return -EFAULT;
+    }
+    return -EAGAIN;
+}
+
+/* futimes(fd, tv) -> futimesat(fd, NULL, tv) */
+static long emul_futimes(pid_t pid, uint64_t args[6]) {
+    (void)pid;
+    args[2] = args[1];
+    args[1] = 0;
+    return -EAGAIN;
+}
+
 static long emul_sendto(pid_t pid, uint64_t args[6]) {
-    int sockfd = (int)args[0];
-    /* buf, len, flags passed through unchanged */
-    uint64_t dest_addr = args[4];
-    socklen_t addrlen = (socklen_t)args[5];
-    
-    BSD_TRACE("sendto: fd=%d dest=0x%lx addrlen=%d", sockfd, dest_addr, addrlen);
-    
-    if (dest_addr == 0 || addrlen == 0) {
-        return -EAGAIN;  /* Execute syscall normally */
+    args[3] = msg_flags_to_linux((uint32_t)args[3]);
+    if (args[4] && args[5]) {
+        uint64_t a = sockaddr_in_to_linux(pid, args[4], (socklen_t)args[5]);
+        if (!a) return -EFAULT;
+        args[4] = a;
     }
-    
-    /* Read FreeBSD sockaddr from child's memory */
-    uint8_t fbsd_buf[128];
-    if (addrlen > sizeof(fbsd_buf)) addrlen = sizeof(fbsd_buf);
-    
-    struct iovec local = { fbsd_buf, addrlen };
-    struct iovec remote = { (void *)dest_addr, addrlen };
-    
-    if (process_vm_readv(pid, &local, 1, &remote, 1, 0) < 0) {
-        return -EFAULT;
-    }
-    
-    uint8_t fbsd_family = fbsd_buf[1];
-    
-    /* Convert to Linux format */
-    uint8_t linux_buf[128];
-    memset(linux_buf, 0, addrlen);
-    linux_buf[0] = fbsd_family;
-    linux_buf[1] = 0;
-    if (addrlen > 2) {
-        memcpy(linux_buf + 2, fbsd_buf + 2, addrlen - 2);
-    }
-    
-    /* Write back to child's memory */
-    struct iovec local_w = { linux_buf, addrlen };
-    struct iovec remote_w = { (void *)dest_addr, addrlen };
-    
-    if (process_vm_writev(pid, &local_w, 1, &remote_w, 1, 0) < 0) {
-        return -EFAULT;
-    }
-    
-    BSD_TRACE("sendto: translated sockaddr, family=%d", fbsd_family);
-    return -EAGAIN;  /* Execute syscall normally */
+    return -EAGAIN;
 }
 
 /*
@@ -2617,6 +1992,7 @@ static long emul_socket(pid_t pid, uint64_t args[6]) {
     
     /* Update args with translated type */
     args[1] = (uint64_t)linux_type;
+    if (domain == 28) args[0] = 10;  /* AF_INET6: FreeBSD 28, Linux 10 */
     
     /* Return -EAGAIN to let syscall proceed with translated args */
     return -EAGAIN;

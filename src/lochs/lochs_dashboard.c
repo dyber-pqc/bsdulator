@@ -30,7 +30,11 @@
 #include <errno.h>
 #include <stdarg.h>
 #include <stdint.h>
+#include <sys/statvfs.h>
+#include <sys/utsname.h>
 #include "bsdulator/lochs.h"
+#include "bsdulator/lochs_exec.h"
+#include "bsdulator/lochs_ns.h"
 #include "lochs_dashboard_html.h"
 
 #define DASHBOARD_DEFAULT_PORT  8420
@@ -63,10 +67,14 @@ typedef struct {
 
 static volatile sig_atomic_t dashboard_running = 1;
 
-/* Resolved path to our own binary, used by popen() so the daemon
+/* Resolved path to our own binary, used by lochs_capture() so the daemon
  * works even when /usr/local/bin isn't in PATH.  Filled once at
  * startup by resolve_self(). */
 static char lochs_bin[256] = "lochs";
+
+/* Address the dashboard binds to. Loopback by default: the API can run
+ * commands inside containers, so exposing it is an explicit choice. */
+static char listen_addr[64] = "127.0.0.1";
 
 static void resolve_self(void) {
     ssize_t n = readlink("/proc/self/exe", lochs_bin, sizeof(lochs_bin) - 1);
@@ -81,6 +89,44 @@ static void resolve_self(void) {
 /* ====================================================================
  * Helpers
  * ==================================================================== */
+
+static int json_esc(char *out, int max, const char *s);
+static void send_json(int fd, int status, const char *json, int len);
+static void send_error(int fd, int status, const char *msg);
+
+/* Send {"ok":..,"output":".."} for a command's collected output. */
+static void reply_output(int fd, int ok, const char *output) {
+    size_t esc_sz = strlen(output) * 6 + 1;
+    size_t buf_sz = esc_sz + 64;
+    char *esc = malloc(esc_sz);
+    char *buf = malloc(buf_sz);
+    if (!esc || !buf) {
+        free(esc);
+        free(buf);
+        send_error(fd, 500, "out of memory");
+        return;
+    }
+    json_esc(esc, (int)esc_sz, output);
+    int len = snprintf(buf, buf_sz, "{\"ok\":%s,\"output\":\"%s\"}",
+                       ok ? "true" : "false", esc);
+    send_json(fd, 200, buf, len);
+    free(esc);
+    free(buf);
+}
+
+/* Run argv without a shell, collect up to outsz bytes, reply as JSON. */
+static void run_and_reply(int fd, const char *const argv[], size_t outsz) {
+    char *output = malloc(outsz);
+    if (!output) { send_error(fd, 500, "out of memory"); return; }
+    int ret = lochs_capture(argv, output, outsz);
+    if (ret < 0) {
+        free(output);
+        send_error(fd, 500, "failed to execute command");
+        return;
+    }
+    reply_output(fd, ret == 0, output);
+    free(output);
+}
 
 static void safe_strcpy(char *dst, const char *src, size_t dst_size) {
     if (dst_size == 0) return;
@@ -222,6 +268,7 @@ typedef struct {
     int body_len;
     int content_length;
     char authorization[128]; /* Authorization header value */
+    char host[128];          /* Host header value */
 } http_request_t;
 
 /* Extract a quoted string value from JSON: "key":"value" → value */
@@ -307,16 +354,32 @@ static int parse_request(const char *raw, int raw_len, http_request_t *req) {
         }
     }
 
-    /* Extract Authorization header */
-    const char *auth_hdr = strstr(raw, "Authorization: ");
-    if (!auth_hdr) auth_hdr = strstr(raw, "authorization: ");
-    if (auth_hdr) {
-        auth_hdr += 15; /* Skip "Authorization: " */
-        int ai = 0;
-        while (*auth_hdr && *auth_hdr != '\r' && *auth_hdr != '\n'
-               && ai < (int)sizeof(req->authorization) - 1)
-            req->authorization[ai++] = *auth_hdr++;
-        req->authorization[ai] = '\0';
+    /* Headers: only from the header block (never the body), names in any
+     * case */
+    const char *hend = strstr(raw, "\r\n\r\n");
+    if (!hend) hend = raw + raw_len;
+    const char *line = strstr(raw, "\r\n");
+    if (!line) return 0;
+    while (line < hend) {
+        line += 2;
+        const char *eol = strstr(line, "\r\n");
+        if (!eol || eol > hend) eol = hend;
+        char *dst = NULL;
+        size_t dsz = 0, skip = 0;
+        if (strncasecmp(line, "Authorization:", 14) == 0) {
+            dst = req->authorization; dsz = sizeof(req->authorization); skip = 14;
+        } else if (strncasecmp(line, "Host:", 5) == 0) {
+            dst = req->host; dsz = sizeof(req->host); skip = 5;
+        }
+        if (dst) {
+            const char *v = line + skip;
+            while (v < eol && *v == ' ') v++;
+            size_t vl = (size_t)(eol - v);
+            if (vl >= dsz) vl = dsz - 1;
+            memcpy(dst, v, vl);
+            dst[vl] = '\0';
+        }
+        line = eol;
     }
 
     return 0;
@@ -324,9 +387,11 @@ static int parse_request(const char *raw, int raw_len, http_request_t *req) {
 
 static void send_response(int fd, int status, const char *content_type,
                            const char *body, int body_len) {
-    char header[512];
+    char header[1024];
     const char *reason = "OK";
     if (status == 401) reason = "Unauthorized";
+    else if (status == 403) reason = "Forbidden";
+    else if (status == 405) reason = "Method Not Allowed";
     else if (status == 404) reason = "Not Found";
     else if (status == 400) reason = "Bad Request";
     else if (status == 500) reason = "Internal Server Error";
@@ -335,11 +400,19 @@ static void send_response(int fd, int status, const char *content_type,
         "HTTP/1.1 %d %s\r\n"
         "Content-Type: %s\r\n"
         "Content-Length: %d\r\n"
-        "Access-Control-Allow-Origin: *\r\n"
-        "Access-Control-Allow-Methods: GET, POST, DELETE, OPTIONS\r\n"
+        "X-Content-Type-Options: nosniff\r\n"
+        "Referrer-Policy: no-referrer\r\n"
+        "Cache-Control: no-store\r\n"
+        "%s"
         "Connection: close\r\n"
         "\r\n",
-        status, reason, content_type, body_len);
+        status, reason, content_type, body_len,
+        strncmp(content_type, "text/html", 9) == 0
+            ? "Content-Security-Policy: default-src 'self'; script-src 'self' 'unsafe-inline'; "
+              "style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; "
+              "frame-ancestors 'none'; base-uri 'none'; form-action 'none'\r\n"
+              "X-Frame-Options: DENY\r\n"
+            : "");
 
     /* Send header */
     ssize_t w = write(fd, header, (size_t)hlen);
@@ -441,7 +514,9 @@ static int serialize_container(char *buf, int pos, int max, lochs_jail_t *j) {
     pos = jappend(buf, pos, max, "\"created_at\":%ld,", (long)j->created_at);
     pos = jappend(buf, pos, max, "\"started_at\":%ld,", (long)j->started_at);
 
-    json_esc(esc, sizeof(esc), j->ip4_addr);
+    /* The jail's own address, else its network namespace's */
+    const char *ip = j->ip4_addr[0] ? j->ip4_addr : lochs_ns_ip(j->name);
+    json_esc(esc, sizeof(esc), ip ? ip : "");
     pos = jappend(buf, pos, max, "\"ip4_addr\":\"%s\",", esc);
     json_esc(esc, sizeof(esc), j->network);
     pos = jappend(buf, pos, max, "\"network\":\"%s\",", esc);
@@ -575,39 +650,32 @@ static void api_container_action(int fd, const char *path_after) {
         return;
     }
 
+    if (!lochs_valid_name(name)) { send_error(fd, 400, "invalid name"); return; }
+
     /* For restart: stop then start */
-    char cmd[2048];
     if (strcmp(action, "restart") == 0) {
-        snprintf(cmd, sizeof(cmd), "%s stop %s 2>&1 && %s start %s 2>&1",
-                 lochs_bin, name, lochs_bin, name);
+        const char *stop_argv[] = { lochs_bin, "stop", name, NULL };
+        const char *start_argv[] = { lochs_bin, "start", name, NULL };
+        char output[4096] = "";
+        size_t used;
+        int ok = (lochs_capture(stop_argv, output, sizeof(output)) == 0);
+        used = strlen(output);
+        if (ok)
+            ok = (lochs_capture(start_argv, output + used, sizeof(output) - used) == 0);
+        reply_output(fd, ok, output);
+    } else if (strcmp(action, "rm") == 0) {
+        /* Delete removes a running container too, as Docker's does */
+        const char *argv[] = { lochs_bin, "rm", "-f", name, NULL };
+        run_and_reply(fd, argv, 4096);
     } else {
-        snprintf(cmd, sizeof(cmd), "%s %s %s 2>&1", lochs_bin, action, name);
-    }
-
-    char output[4096] = "";
-    int out_pos = 0;
-    FILE *fp = popen(cmd, "r");
-    if (fp) {
-        char line[256];
-        while (fgets(line, sizeof(line), fp) && out_pos < (int)sizeof(output) - 256) {
-            out_pos += snprintf(output + out_pos, sizeof(output) - (size_t)out_pos, "%s", line);
-        }
-        int ret = pclose(fp);
-        int ok = (WIFEXITED(ret) && WEXITSTATUS(ret) == 0);
-
-        char esc[4096];
-        json_esc(esc, sizeof(esc), output);
-        char buf[8192];
-        int len = snprintf(buf, sizeof(buf),
-            "{\"ok\":%s,\"output\":\"%s\"}", ok ? "true" : "false", esc);
-        send_json(fd, 200, buf, len);
-    } else {
-        send_error(fd, 500, "failed to execute command");
+        const char *argv[] = { lochs_bin, action, name, NULL };
+        run_and_reply(fd, argv, 4096);
     }
 }
 
 /* GET /api/logs/<name> */
 static void api_container_logs(int fd, const char *name) {
+    if (!lochs_valid_name(name)) { send_error(fd, 400, "invalid name"); return; }
     char path[512];
     snprintf(path, sizeof(path), "%s/%s.log", LOG_DIR, name);
 
@@ -657,6 +725,7 @@ static void api_container_logs(int fd, const char *name) {
 
 /* GET /api/stats/<name> */
 static void api_container_stats(int fd, const char *name) {
+    if (!lochs_valid_name(name)) { send_error(fd, 400, "invalid name"); return; }
     long long cpu_usec = cgroup_read_cpu_usec(name);
     long long mem = cgroup_read_ll(name, "memory.current");
     long long mem_max = cgroup_read_ll(name, "memory.max");
@@ -689,6 +758,7 @@ static void api_container_stats(int fd, const char *name) {
 
 /* GET /api/stats/<name>/history */
 static void api_stats_history(int fd, const char *name) {
+    if (!lochs_valid_name(name)) { send_error(fd, 400, "invalid name"); return; }
     stats_history_t *h = stats_history_get(name);
     char *buf = malloc(65536);
     if (!buf) { send_error(fd, 500, "out of memory"); return; }
@@ -853,55 +923,24 @@ static void api_network_create(int fd, http_request_t *req) {
     json_get_str(req->body, "name", name, sizeof(name));
     json_get_str(req->body, "subnet", subnet, sizeof(subnet));
     if (!name[0]) { send_error(fd, 400, "missing name"); return; }
-    if (!is_safe_name(name)) { send_error(fd, 400, "invalid name"); return; }
+    if (!lochs_valid_name(name)) { send_error(fd, 400, "invalid name"); return; }
+    if (subnet[0] && !is_safe_name(subnet)) { send_error(fd, 400, "invalid subnet"); return; }
 
-    char cmd[1024];
-    if (subnet[0] && is_safe_name(subnet))
-        snprintf(cmd, sizeof(cmd), "%s network create %s --subnet %s 2>&1",
-                 lochs_bin, name, subnet);
-    else
-        snprintf(cmd, sizeof(cmd), "%s network create %s 2>&1", lochs_bin, name);
-
-    char output[4096] = "";
-    int out_pos = 0;
-    FILE *fp = popen(cmd, "r");
-    if (!fp) { send_error(fd, 500, "failed to execute"); return; }
-    char line[256];
-    while (fgets(line, sizeof(line), fp) && out_pos < (int)sizeof(output) - 256)
-        out_pos += snprintf(output + out_pos, sizeof(output) - (size_t)out_pos, "%s", line);
-    int ret = pclose(fp);
-    int ok = (WIFEXITED(ret) && WEXITSTATUS(ret) == 0);
-
-    char esc_out[4096];
-    json_esc(esc_out, sizeof(esc_out), output);
-    char buf[8192];
-    int len = snprintf(buf, sizeof(buf),
-        "{\"ok\":%s,\"output\":\"%s\"}", ok ? "true" : "false", esc_out);
-    send_json(fd, 200, buf, len);
+    if (subnet[0]) {
+        const char *argv[] = { lochs_bin, "network", "create", name,
+                               "--subnet", subnet, NULL };
+        run_and_reply(fd, argv, 4096);
+    } else {
+        const char *argv[] = { lochs_bin, "network", "create", name, NULL };
+        run_and_reply(fd, argv, 4096);
+    }
 }
 
 /* DELETE /api/networks/<name> */
 static void api_network_delete(int fd, const char *name) {
-    if (!is_safe_name(name)) { send_error(fd, 400, "invalid name"); return; }
-    char cmd[512];
-    snprintf(cmd, sizeof(cmd), "%s network rm %s 2>&1", lochs_bin, name);
-
-    char output[4096] = "";
-    int out_pos = 0;
-    FILE *fp = popen(cmd, "r");
-    if (!fp) { send_error(fd, 500, "failed to execute"); return; }
-    char line[256];
-    while (fgets(line, sizeof(line), fp) && out_pos < (int)sizeof(output) - 256)
-        out_pos += snprintf(output + out_pos, sizeof(output) - (size_t)out_pos, "%s", line);
-    int ret = pclose(fp);
-    int ok = (WIFEXITED(ret) && WEXITSTATUS(ret) == 0);
-
-    char esc_out[4096];
-    json_esc(esc_out, sizeof(esc_out), output);
-    char buf[8192];
-    int len = snprintf(buf, sizeof(buf),
-        "{\"ok\":%s,\"output\":\"%s\"}", ok ? "true" : "false", esc_out);
-    send_json(fd, 200, buf, len);
+    if (!lochs_valid_name(name)) { send_error(fd, 400, "invalid name"); return; }
+    const char *argv[] = { lochs_bin, "network", "rm", name, NULL };
+    run_and_reply(fd, argv, 4096);
 }
 
 /* POST /api/volumes — create a volume */
@@ -910,51 +949,17 @@ static void api_volume_create(int fd, http_request_t *req) {
     char name[64];
     json_get_str(req->body, "name", name, sizeof(name));
     if (!name[0]) { send_error(fd, 400, "missing name"); return; }
-    if (!is_safe_name(name)) { send_error(fd, 400, "invalid name"); return; }
+    if (!lochs_valid_name(name)) { send_error(fd, 400, "invalid name"); return; }
 
-    char cmd[512];
-    snprintf(cmd, sizeof(cmd), "%s volume create %s 2>&1", lochs_bin, name);
-
-    char output[4096] = "";
-    int out_pos = 0;
-    FILE *fp = popen(cmd, "r");
-    if (!fp) { send_error(fd, 500, "failed to execute"); return; }
-    char line[256];
-    while (fgets(line, sizeof(line), fp) && out_pos < (int)sizeof(output) - 256)
-        out_pos += snprintf(output + out_pos, sizeof(output) - (size_t)out_pos, "%s", line);
-    int ret = pclose(fp);
-    int ok = (WIFEXITED(ret) && WEXITSTATUS(ret) == 0);
-
-    char esc_out[4096];
-    json_esc(esc_out, sizeof(esc_out), output);
-    char buf[8192];
-    int len = snprintf(buf, sizeof(buf),
-        "{\"ok\":%s,\"output\":\"%s\"}", ok ? "true" : "false", esc_out);
-    send_json(fd, 200, buf, len);
+    const char *argv[] = { lochs_bin, "volume", "create", name, NULL };
+    run_and_reply(fd, argv, 4096);
 }
 
 /* DELETE /api/volumes/<name> */
 static void api_volume_delete(int fd, const char *name) {
-    if (!is_safe_name(name)) { send_error(fd, 400, "invalid name"); return; }
-    char cmd[512];
-    snprintf(cmd, sizeof(cmd), "%s volume rm %s 2>&1", lochs_bin, name);
-
-    char output[4096] = "";
-    int out_pos = 0;
-    FILE *fp = popen(cmd, "r");
-    if (!fp) { send_error(fd, 500, "failed to execute"); return; }
-    char line[256];
-    while (fgets(line, sizeof(line), fp) && out_pos < (int)sizeof(output) - 256)
-        out_pos += snprintf(output + out_pos, sizeof(output) - (size_t)out_pos, "%s", line);
-    int ret = pclose(fp);
-    int ok = (WIFEXITED(ret) && WEXITSTATUS(ret) == 0);
-
-    char esc_out[4096];
-    json_esc(esc_out, sizeof(esc_out), output);
-    char buf[8192];
-    int len = snprintf(buf, sizeof(buf),
-        "{\"ok\":%s,\"output\":\"%s\"}", ok ? "true" : "false", esc_out);
-    send_json(fd, 200, buf, len);
+    if (!lochs_valid_name(name)) { send_error(fd, 400, "invalid name"); return; }
+    const char *argv[] = { lochs_bin, "volume", "rm", name, NULL };
+    run_and_reply(fd, argv, 4096);
 }
 
 /* POST /api/build — Build from Lochfile content */
@@ -964,7 +969,7 @@ static void api_build(int fd, http_request_t *req) {
     json_get_str(req->body, "tag", tag, sizeof(tag));
     json_get_str(req->body, "content", content, sizeof(content));
     if (!content[0]) { send_error(fd, 400, "missing Lochfile content"); return; }
-    if (tag[0] && !is_safe_name(tag)) { send_error(fd, 400, "invalid tag"); return; }
+    if (tag[0] && !lochs_valid_image_ref(tag)) { send_error(fd, 400, "invalid tag"); return; }
 
     /* Write Lochfile to temp file */
     char tmppath[128] = "/tmp/lochs_build_XXXXXX";
@@ -974,68 +979,25 @@ static void api_build(int fd, http_request_t *req) {
     close(tmpfd);
     if (w < 0) { unlink(tmppath); send_error(fd, 500, "failed to write temp file"); return; }
 
-    char cmd[2048];
-    if (tag[0])
-        snprintf(cmd, sizeof(cmd), "%s build -f %s -t %s 2>&1", lochs_bin, tmppath, tag);
-    else
-        snprintf(cmd, sizeof(cmd), "%s build -f %s 2>&1", lochs_bin, tmppath);
-
-    char output[8192] = "";
-    int out_pos = 0;
-    FILE *fp = popen(cmd, "r");
-    if (!fp) { unlink(tmppath); send_error(fd, 500, "failed to execute"); return; }
-    char line[256];
-    while (fgets(line, sizeof(line), fp) && out_pos < (int)sizeof(output) - 256)
-        out_pos += snprintf(output + out_pos, sizeof(output) - (size_t)out_pos, "%s", line);
-    int ret = pclose(fp);
-    int ok = (WIFEXITED(ret) && WEXITSTATUS(ret) == 0);
+    if (tag[0]) {
+        const char *argv[] = { lochs_bin, "build", "-f", tmppath, "-t", tag, NULL };
+        run_and_reply(fd, argv, 8192);
+    } else {
+        const char *argv[] = { lochs_bin, "build", "-f", tmppath, NULL };
+        run_and_reply(fd, argv, 8192);
+    }
     unlink(tmppath);
-
-    char *buf = malloc(32768);
-    if (!buf) { send_error(fd, 500, "out of memory"); return; }
-    char esc_out[16384];
-    json_esc(esc_out, sizeof(esc_out), output);
-    int len = snprintf(buf, 32768,
-        "{\"ok\":%s,\"output\":\"%s\"}", ok ? "true" : "false", esc_out);
-    send_json(fd, 200, buf, len);
-    free(buf);
 }
 
 /* DELETE /api/images/<spec> */
 static void api_image_delete(int fd, const char *image_spec) {
-    /* Validate: only allow sane characters */
-    for (const char *p = image_spec; *p; p++) {
-        if (!(*p >= 'a' && *p <= 'z') && !(*p >= 'A' && *p <= 'Z') &&
-            !(*p >= '0' && *p <= '9') && *p != ':' && *p != '-' &&
-            *p != '_' && *p != '.' && *p != '/') {
-            send_error(fd, 400, "invalid image name");
-            return;
-        }
+    if (!lochs_valid_image_ref(image_spec)) {
+        send_error(fd, 400, "invalid image name");
+        return;
     }
 
-    char cmd[1024];
-    snprintf(cmd, sizeof(cmd), "%s rmi %s 2>&1", lochs_bin, image_spec);
-
-    char output[4096] = "";
-    int out_pos = 0;
-    FILE *fp = popen(cmd, "r");
-    if (fp) {
-        char line[256];
-        while (fgets(line, sizeof(line), fp) && out_pos < (int)sizeof(output) - 256) {
-            out_pos += snprintf(output + out_pos, sizeof(output) - (size_t)out_pos, "%s", line);
-        }
-        int ret = pclose(fp);
-        int ok = (WIFEXITED(ret) && WEXITSTATUS(ret) == 0);
-
-        char esc_out[4096];
-        json_esc(esc_out, sizeof(esc_out), output);
-        char buf[8192];
-        int len = snprintf(buf, sizeof(buf),
-            "{\"ok\":%s,\"output\":\"%s\"}", ok ? "true" : "false", esc_out);
-        send_json(fd, 200, buf, len);
-    } else {
-        send_error(fd, 500, "failed to execute command");
-    }
+    const char *argv[] = { lochs_bin, "rmi", image_spec, NULL };
+    run_and_reply(fd, argv, 4096);
 }
 
 /* POST /api/containers — Create a new container */
@@ -1055,83 +1017,71 @@ static void api_container_create(int fd, http_request_t *req) {
 
     if (!name[0]) { send_error(fd, 400, "missing name"); return; }
     if (!image[0]) { send_error(fd, 400, "missing image"); return; }
-    if (!is_safe_name(name) || !is_safe_name(image)) {
+    if (!lochs_valid_name(name) || !lochs_valid_image_ref(image)) {
         send_error(fd, 400, "invalid characters");
         return;
     }
 
-    /* Build command */
-    char cmd[2048];
-    int cpos = 0;
-    cpos += snprintf(cmd + cpos, sizeof(cmd) - (size_t)cpos,
-        "%s create %s -i %s", lochs_bin, name, image);
+    /* Build the argument vector; every value is a separate argument, so
+     * no value is ever parsed by a shell. */
+    #define CREATE_MAX_ARGS 96
+    const char *argv[CREATE_MAX_ARGS];
+    char ports_copy[256], env_copy[512];
+    int ac = 0;
+    argv[ac++] = lochs_bin;
+    argv[ac++] = "create";
+    argv[ac++] = name;
+    argv[ac++] = "-i";
+    argv[ac++] = image;
 
-    /* Parse ports: comma-separated "8080:80,3000:3000" */
-    if (ports_str[0]) {
-        char *tok = ports_str, *sep;
-        while ((sep = strchr(tok, ',')) != NULL || tok[0]) {
-            char port_one[32];
-            if (sep) { size_t pl2 = (size_t)(sep - tok); if(pl2>=sizeof(port_one))pl2=sizeof(port_one)-1;
-                memcpy(port_one,tok,pl2);port_one[pl2]='\0'; tok=sep+1; }
-            else { safe_strcpy(port_one, tok, sizeof(port_one)); tok += strlen(tok); }
-            if (port_one[0] && is_safe_name(port_one))
-                cpos += snprintf(cmd + cpos, sizeof(cmd) - (size_t)cpos, " -p %s", port_one);
-            if (!sep) break;
-        }
+    /* Ports: comma-separated "8080:80,3000:3000" */
+    safe_strcpy(ports_copy, ports_str, sizeof(ports_copy));
+    for (char *save = NULL, *tok = strtok_r(ports_copy, ",", &save);
+         tok && ac < CREATE_MAX_ARGS - 12; tok = strtok_r(NULL, ",", &save)) {
+        if (!is_safe_name(tok)) { send_error(fd, 400, "invalid port"); return; }
+        argv[ac++] = "-p";
+        argv[ac++] = tok;
     }
-    if (memory[0] && is_safe_name(memory))
-        cpos += snprintf(cmd + cpos, sizeof(cmd) - (size_t)cpos, " --memory %s", memory);
-    if (cpus[0] && is_safe_name(cpus))
-        cpos += snprintf(cmd + cpos, sizeof(cmd) - (size_t)cpos, " --cpus %s", cpus);
-    if (pids_str[0] && is_safe_name(pids_str))
-        cpos += snprintf(cmd + cpos, sizeof(cmd) - (size_t)cpos, " --pids-limit %s", pids_str);
-
-    /* Parse env: comma-separated "KEY=val,KEY2=val2" */
-    if (env_str[0]) {
-        char *tok = env_str, *sep;
-        while ((sep = strchr(tok, ',')) != NULL || tok[0]) {
-            char env_one[128];
-            if (sep) { size_t el = (size_t)(sep - tok); if(el>=sizeof(env_one))el=sizeof(env_one)-1;
-                memcpy(env_one,tok,el);env_one[el]='\0'; tok=sep+1; }
-            else { safe_strcpy(env_one, tok, sizeof(env_one)); tok += strlen(tok); }
-            if (env_one[0])
-                cpos += snprintf(cmd + cpos, sizeof(cmd) - (size_t)cpos, " -e %s", env_one);
-            if (!sep) break;
-        }
+    if (memory[0]) {
+        if (!is_safe_name(memory)) { send_error(fd, 400, "invalid memory"); return; }
+        argv[ac++] = "--memory";
+        argv[ac++] = memory;
+    }
+    if (cpus[0]) {
+        if (!is_safe_name(cpus)) { send_error(fd, 400, "invalid cpus"); return; }
+        argv[ac++] = "--cpus";
+        argv[ac++] = cpus;
+    }
+    if (pids_str[0]) {
+        if (!is_safe_name(pids_str)) { send_error(fd, 400, "invalid pids"); return; }
+        argv[ac++] = "--pids-limit";
+        argv[ac++] = pids_str;
     }
 
-    cpos += snprintf(cmd + cpos, sizeof(cmd) - (size_t)cpos, " 2>&1");
+    /* Env: comma-separated "KEY=val,KEY2=val2"; values may hold any
+     * characters because they are passed as single arguments. */
+    safe_strcpy(env_copy, env_str, sizeof(env_copy));
+    for (char *save = NULL, *tok = strtok_r(env_copy, ",", &save);
+         tok && ac < CREATE_MAX_ARGS - 3; tok = strtok_r(NULL, ",", &save)) {
+        argv[ac++] = "-e";
+        argv[ac++] = tok;
+    }
+    argv[ac] = NULL;
 
-    /* Execute create */
     char output[4096] = "";
-    int out_pos = 0;
-    FILE *fp = popen(cmd, "r");
-    if (!fp) { send_error(fd, 500, "failed to execute"); return; }
-    char line[256];
-    while (fgets(line, sizeof(line), fp) && out_pos < (int)sizeof(output) - 256)
-        out_pos += snprintf(output + out_pos, sizeof(output) - (size_t)out_pos, "%s", line);
-    int ret = pclose(fp);
-    int ok = (WIFEXITED(ret) && WEXITSTATUS(ret) == 0);
+    int ret = lochs_capture(argv, output, sizeof(output));
+    if (ret < 0) { send_error(fd, 500, "failed to execute"); return; }
+    int ok = (ret == 0);
 
     /* Auto-start if requested */
     if (ok && strcmp(start_val, "true") == 0) {
-        char start_cmd[1024];
-        snprintf(start_cmd, sizeof(start_cmd), "%s start %s 2>&1", lochs_bin, name);
-        FILE *sf = popen(start_cmd, "r");
-        if (sf) {
-            while (fgets(line, sizeof(line), sf) && out_pos < (int)sizeof(output) - 256)
-                out_pos += snprintf(output + out_pos, sizeof(output) - (size_t)out_pos, "%s", line);
-            int sr = pclose(sf);
-            if (!WIFEXITED(sr) || WEXITSTATUS(sr) != 0) ok = 0;
-        }
+        const char *start_argv[] = { lochs_bin, "start", name, NULL };
+        size_t used = strlen(output);
+        if (lochs_capture(start_argv, output + used, sizeof(output) - used) != 0)
+            ok = 0;
     }
 
-    char esc_out[4096];
-    json_esc(esc_out, sizeof(esc_out), output);
-    char buf[8192];
-    int len = snprintf(buf, sizeof(buf),
-        "{\"ok\":%s,\"output\":\"%s\"}", ok ? "true" : "false", esc_out);
-    send_json(fd, 200, buf, len);
+    reply_output(fd, ok, output);
 }
 
 /* POST /api/containers/<name>/exec — Execute command in container */
@@ -1148,45 +1098,40 @@ static void api_container_exec(int fd, const char *name, http_request_t *req) {
     if (!jail) { send_error(fd, 404, "container not found"); return; }
     if (jail->state != JAIL_STATE_RUNNING) { send_error(fd, 400, "container not running"); return; }
 
-    /* Sanitize: replace single quotes */
-    for (char *p = user_cmd; *p; p++) { if (*p == '\'') *p = ' '; }
+    /* Run: bsdulator [--netns <ns>] <path>/ld-elf.so.1 <path>/jexec <jail>
+     *      /bin/sh -c <cmd>
+     * The user's command is one argument to the jail's /bin/sh; the host
+     * never parses it. */
+    char ld_path[LOCHS_MAX_PATH + 32], jexec_path[LOCHS_MAX_PATH + 32];
+    snprintf(ld_path, sizeof(ld_path), "%s/libexec/ld-elf.so.1", jail->path);
+    snprintf(jexec_path, sizeof(jexec_path), "%s/usr/sbin/jexec", jail->path);
 
-    /* Build bsdulator command directly (same as lochs_cmd_exec):
-     * bsdulator [--netns <ns>] <path>/ld-elf.so.1 <path>/jexec <jail> /bin/sh -c '<cmd>' */
-    char cmd[4096];
-    int pos;
+    const char *argv[20];
+    int ac = 0;
+    char ns_arg[16];
+    argv[ac++] = lochs_bsdulator_path();
+    argv[ac++] = "-r";
+    argv[ac++] = jail->path;
+    lochs_ns_add_args(jail->name, argv, &ac, ns_arg, sizeof(ns_arg));
     if (jail->netns[0]) {
-        pos = snprintf(cmd, sizeof(cmd),
-            "/usr/local/bin/bsdulator --netns %s %s/libexec/ld-elf.so.1 %s/usr/sbin/jexec %s /bin/sh -c '%s'",
-            jail->netns, jail->path, jail->path, jail->name, user_cmd);
-    } else {
-        pos = snprintf(cmd, sizeof(cmd),
-            "/usr/local/bin/bsdulator %s/libexec/ld-elf.so.1 %s/usr/sbin/jexec %s /bin/sh -c '%s'",
-            jail->path, jail->path, jail->name, user_cmd);
+        argv[ac++] = "--netns";
+        argv[ac++] = jail->netns;
     }
-    (void)pos;
-    /* Append stderr redirect */
-    strncat(cmd, " 2>&1", sizeof(cmd) - strlen(cmd) - 1);
+    argv[ac++] = ld_path;
+    argv[ac++] = jexec_path;
+    argv[ac++] = jail->name;
+    argv[ac++] = "/bin/sh";
+    argv[ac++] = "-c";
+    argv[ac++] = user_cmd;
+    argv[ac] = NULL;
 
-    char output[8192] = "";
-    int out_pos = 0;
-    FILE *fp = popen(cmd, "r");
-    if (!fp) { send_error(fd, 500, "failed to execute"); return; }
-    char line[256];
-    while (fgets(line, sizeof(line), fp) && out_pos < (int)sizeof(output) - 256)
-        out_pos += snprintf(output + out_pos, sizeof(output) - (size_t)out_pos, "%s", line);
-    int ret = pclose(fp);
-    int ok = (WIFEXITED(ret) && WEXITSTATUS(ret) == 0);
-
-    /* Use larger buffer for exec output */
-    char *buf = malloc(32768);
-    if (!buf) { send_error(fd, 500, "out of memory"); return; }
-    char esc_out[16384];
-    json_esc(esc_out, sizeof(esc_out), output);
-    int len = snprintf(buf, 32768,
-        "{\"ok\":%s,\"output\":\"%s\"}", ok ? "true" : "false", esc_out);
-    send_json(fd, 200, buf, len);
-    free(buf);
+    /* The container's environment, none of the dashboard's */
+    lochs_env_t cenv;
+    if (lochs_jail_env(jail, &cenv) < 0) { send_error(fd, 500, "out of memory"); return; }
+    lochs_set_child_env(cenv.v);
+    run_and_reply(fd, argv, 8192);
+    lochs_set_child_env(NULL);
+    lochs_env_free(&cenv);
 }
 
 /* POST /api/images/pull — Pull an image */
@@ -1196,33 +1141,15 @@ static void api_image_pull(int fd, http_request_t *req) {
     char image[128];
     json_get_str(req->body, "image", image, sizeof(image));
     if (!image[0]) { send_error(fd, 400, "missing image name"); return; }
-    if (!is_safe_name(image)) { send_error(fd, 400, "invalid image name"); return; }
+    if (!lochs_valid_image_ref(image)) { send_error(fd, 400, "invalid image name"); return; }
 
-    char cmd[1024];
-    snprintf(cmd, sizeof(cmd), "%s pull %s 2>&1", lochs_bin, image);
-
-    char output[8192] = "";
-    int out_pos = 0;
-    FILE *fp = popen(cmd, "r");
-    if (!fp) { send_error(fd, 500, "failed to execute"); return; }
-    char line[256];
-    while (fgets(line, sizeof(line), fp) && out_pos < (int)sizeof(output) - 256)
-        out_pos += snprintf(output + out_pos, sizeof(output) - (size_t)out_pos, "%s", line);
-    int ret = pclose(fp);
-    int ok = (WIFEXITED(ret) && WEXITSTATUS(ret) == 0);
-
-    char esc_out[8192];
-    json_esc(esc_out, sizeof(esc_out), output);
-    char *buf = malloc(32768);
-    if (!buf) { send_error(fd, 500, "out of memory"); return; }
-    int len = snprintf(buf, 32768,
-        "{\"ok\":%s,\"output\":\"%s\"}", ok ? "true" : "false", esc_out);
-    send_json(fd, 200, buf, len);
-    free(buf);
+    const char *argv[] = { lochs_bin, "pull", image, NULL };
+    run_and_reply(fd, argv, 8192);
 }
 
 /* GET /api/logs/<name>/download — Raw log file download */
 static void api_logs_download(int fd, const char *name) {
+    if (!lochs_valid_name(name)) { send_error(fd, 400, "invalid name"); return; }
     char path[512];
     snprintf(path, sizeof(path), "%s/%s.log", LOG_DIR, name);
 
@@ -1254,7 +1181,7 @@ static void api_logs_download(int fd, const char *name) {
         "Content-Type: text/plain; charset=utf-8\r\n"
         "Content-Length: %zu\r\n"
         "Content-Disposition: attachment; filename=\"%s.log\"\r\n"
-        "Access-Control-Allow-Origin: *\r\n"
+        "X-Content-Type-Options: nosniff\r\n"
         "Connection: close\r\n\r\n",
         nread, name);
     ssize_t w = write(fd, header, (size_t)hlen);
@@ -1298,6 +1225,97 @@ static int dashboard_start_tls(int http_port, int tls_port,
     fprintf(stderr, "TLS proxy: socat pid=%d, port %d -> %d\n",
             pid, tls_port, http_port);
     return 0;
+}
+
+/* GET /api/machine — the engine, its limits and the host's resources */
+static long long file_ll(const char *path) {
+    FILE *f = fopen(path, "r");
+    if (!f) return -1;
+    long long v = -1;
+    if (fscanf(f, "%lld", &v) != 1) v = -1;
+    fclose(f);
+    return v;
+}
+
+static long long meminfo_kb(const char *key) {
+    FILE *f = fopen("/proc/meminfo", "r");
+    if (!f) return -1;
+    char line[256];
+    size_t kl = strlen(key);
+    long long v = -1;
+    while (fgets(line, sizeof(line), f)) {
+        if (strncmp(line, key, kl) == 0 && line[kl] == ':') { v = atoll(line + kl + 1); break; }
+    }
+    fclose(f);
+    return v;
+}
+
+static void api_machine(int fd) {
+    struct utsname u;
+    if (uname(&u) != 0) memset(&u, 0, sizeof(u));
+    long ncpu = sysconf(_SC_NPROCESSORS_ONLN);
+    long long mem_total = meminfo_kb("MemTotal");
+    long long cg_mem = cgroup_read_ll("", "memory.current");
+    long long cg_mem_max = cgroup_read_ll("", "memory.max");
+    long long cg_pids_max = cgroup_read_ll("", "pids.max");
+    long long cg_cpu = cgroup_read_cpu_usec("");
+    char cpu_max[64] = "";
+    FILE *f = fopen(CGROUP_LOCHS "/cpu.max", "r");
+    if (f) {
+        if (!fgets(cpu_max, sizeof(cpu_max), f)) cpu_max[0] = '\0';
+        cpu_max[strcspn(cpu_max, "\n")] = '\0';
+        fclose(f);
+    }
+    struct statvfs sv;
+    long long disk_total = -1, disk_free = -1;
+    if (statvfs("/var/lib/lochs", &sv) == 0) {
+        disk_total = (long long)sv.f_blocks * (long long)sv.f_frsize;
+        disk_free = (long long)sv.f_bavail * (long long)sv.f_frsize;
+    }
+    int wsl = strstr(u.release, "microsoft") != NULL || strstr(u.release, "WSL") != NULL;
+    int idmap = lochs_idmap_supported();
+    int userns = file_ll("/proc/sys/user/max_user_namespaces") > 0;
+    int cg2 = access(CGROUP_LOCHS, F_OK) == 0;
+    char rel[160], esc_cpu[128];
+    json_esc(rel, sizeof(rel), u.release);
+    json_esc(esc_cpu, sizeof(esc_cpu), cpu_max);
+    char buf[1536];
+    int len = snprintf(buf, sizeof(buf),
+        "{\"version\":\"%s\",\"engine\":\"bsdulator %s\",\"freebsd_abi\":\"15.0-RELEASE\","
+        "\"kernel\":\"%s\",\"backend\":\"%s\",\"cpus\":%ld,\"memory_total\":%lld,"
+        "\"containers_memory\":%lld,\"containers_memory_max\":%lld,\"containers_pids_max\":%lld,"
+        "\"containers_cpu_usec\":%lld,\"containers_cpu_max\":\"%s\",\"disk_total\":%lld,\"disk_free\":%lld,"
+        "\"time\":%ld,\"isolation\":{\"user_namespaces\":%s,\"idmapped_layers\":%s,"
+        "\"cgroups_v2\":%s,\"seccomp\":true,\"pivot_root\":true,\"unprivileged_tracer\":%s}}",
+        LOCHS_VERSION, LOCHS_VERSION,
+        rel, wsl ? "WSL2" : "Linux", ncpu, mem_total > 0 ? mem_total * 1024 : -1,
+        cg_mem, cg_mem_max, cg_pids_max, cg_cpu, esc_cpu, disk_total, disk_free,
+        (long)time(NULL), userns ? "true" : "false", idmap ? "true" : "false",
+        cg2 ? "true" : "false", userns ? "true" : "false");
+    send_json(fd, 200, buf, len);
+}
+
+/* GET /api/hub — the official image catalog */
+static void api_hub(int fd) {
+    char *buf = malloc(65536);
+    if (!buf) { send_error(fd, 500, "out of memory"); return; }
+    int pos = 0, max = 65536, n = 0;
+    pos = jappend(buf, pos, max, "{\"images\":[");
+    const char *name, *tag, *desc;
+    size_t size_mb;
+    int alias;
+    for (int i = 0; lochs_official_image_at(i, &name, &tag, &desc, &size_mb, &alias); i++) {
+        if (alias) continue;
+        char ne[128], te[64], de[256];
+        json_esc(ne, sizeof(ne), name);
+        json_esc(te, sizeof(te), tag);
+        json_esc(de, sizeof(de), desc);
+        pos = jappend(buf, pos, max, "%s{\"name\":\"%s\",\"tag\":\"%s\",\"description\":\"%s\",\"size_mb\":%zu}",
+                      n++ ? "," : "", ne, te, de, size_mb);
+    }
+    pos = jappend(buf, pos, max, "],\"total\":%d}", n);
+    send_json(fd, 200, buf, pos);
+    free(buf);
 }
 
 /* ====================================================================
@@ -1354,12 +1372,14 @@ static int auth_check(const char *auth_header) {
     if (strncmp(auth_header, "Bearer ", 7) != 0) return 0;
     const char *tok = auth_header + 7;
     size_t tlen = strlen(auth_token);
-    if (strncmp(tok, auth_token, tlen) == 0) {
-        char c = tok[tlen];
-        if (c == '\r' || c == '\n' || c == '\0' || c == ' ')
-            return 1;
-    }
-    return 0;
+    size_t glen = strcspn(tok, " \r\n");
+    if (glen != tlen) return 0;
+
+    /* Constant-time comparison so response timing reveals nothing */
+    unsigned char diff = 0;
+    for (size_t k = 0; k < tlen; k++)
+        diff |= (unsigned char)(tok[k] ^ auth_token[k]);
+    return diff == 0;
 }
 
 /* POST /api/auth — validate token for login */
@@ -1385,10 +1405,23 @@ static void handle_request(int client_fd, http_request_t *req) {
     /* Reload state on every request for freshness */
     lochs_state_load();
 
-    /* Handle CORS preflight */
+    /* Only the dashboard's own page talks to it: no cross-origin access
+     * (no CORS headers, no preflight), and on loopback the Host must be
+     * a loopback name, so a web page cannot reach it by DNS rebinding */
     if (strcmp(req->method, "OPTIONS") == 0) {
-        send_response(client_fd, 200, "text/plain", "", 0);
+        send_error(client_fd, 405, "method not allowed");
         return;
+    }
+    if (strcmp(listen_addr, "127.0.0.1") == 0) {
+        char h[128];
+        safe_strcpy(h, req->host, sizeof(h));
+        char *colon = strrchr(h, ':');
+        if (colon && !strchr(colon, ']')) *colon = '\0';
+        if (strcmp(h, "localhost") != 0 && strcmp(h, "127.0.0.1") != 0 &&
+            strcmp(h, "[::1]") != 0) {
+            send_error(client_fd, 403, "forbidden host");
+            return;
+        }
     }
 
     /* Authentication check for API endpoints (skip /api/auth login) */
@@ -1428,6 +1461,14 @@ static void handle_request(int client_fd, http_request_t *req) {
         }
         if (strcmp(req->path, "/api/volumes") == 0) {
             api_volumes_list(client_fd);
+            return;
+        }
+        if (strcmp(req->path, "/api/machine") == 0) {
+            api_machine(client_fd);
+            return;
+        }
+        if (strcmp(req->path, "/api/hub") == 0) {
+            api_hub(client_fd);
             return;
         }
 
@@ -1573,7 +1614,15 @@ static int dashboard_serve(int port, const char *ssl_cert, const char *ssl_key) 
     memset(&addr, 0, sizeof(addr));
     addr.sin_family = AF_INET;
     addr.sin_port = htons((uint16_t)port);
-    addr.sin_addr.s_addr = INADDR_ANY;
+    if (inet_pton(AF_INET, listen_addr, &addr.sin_addr) != 1) {
+        fprintf(stderr, "Error: invalid listen address '%s'\n", listen_addr);
+        close(server_fd);
+        return 1;
+    }
+    if (strcmp(listen_addr, "127.0.0.1") != 0)
+        fprintf(stderr, "Warning: dashboard listening on %s; anyone who can "
+                "reach this address and has the token can run commands in "
+                "containers.\n", listen_addr);
 
     if (bind(server_fd, (struct sockaddr *)&addr, sizeof(addr)) < 0) {
         perror("bind");
@@ -1602,7 +1651,7 @@ static int dashboard_serve(int port, const char *ssl_cert, const char *ssl_key) 
 
     fprintf(stderr, "Dashboard listening on port %d\n", port);
     if (auth_enabled)
-        fprintf(stderr, "Auth token: %s\n", auth_token);
+        fprintf(stderr, "Open: http://localhost:%d/#token=%s\n", port, auth_token);
 
     while (dashboard_running) {
         /* Use select with 1 second timeout to check running flag */
@@ -1818,6 +1867,8 @@ int lochs_cmd_dashboard(int argc, char **argv) {
             printf("\nOptions:\n");
             printf("  -p, --port <n>    Port to listen on (default: %d)\n",
                    DASHBOARD_DEFAULT_PORT);
+            printf("  --listen <addr>   IPv4 address to bind (default: 127.0.0.1;\n"
+                   "                    use 0.0.0.0 to expose on all interfaces)\n");
             printf("  --foreground      Run in foreground (don't daemonize)\n");
             printf("  --ssl-cert <f>    TLS certificate file (enables HTTPS)\n");
             printf("  --ssl-key <f>     TLS private key file\n");
@@ -1837,6 +1888,16 @@ int lochs_cmd_dashboard(int argc, char **argv) {
                 fprintf(stderr, "Error: invalid port number\n");
                 return 1;
             }
+            i += 2;
+            continue;
+        }
+        if (strcmp(argv[i], "--listen") == 0 && i + 1 < argc) {
+            struct in_addr probe;
+            if (inet_pton(AF_INET, argv[i + 1], &probe) != 1) {
+                fprintf(stderr, "Error: --listen needs an IPv4 address\n");
+                return 1;
+            }
+            safe_strcpy(listen_addr, argv[i + 1], sizeof(listen_addr));
             i += 2;
             continue;
         }

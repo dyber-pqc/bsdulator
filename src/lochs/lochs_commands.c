@@ -17,17 +17,23 @@
 
 #define _GNU_SOURCE
 
+#include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
 #include <getopt.h>
 #include <time.h>
+#include <fcntl.h>
+#include <sys/mount.h>
 #include <sys/stat.h>
 #include <stdint.h>
 #include <signal.h>
 #include <netinet/in.h>  /* For struct in_addr, in6_addr */
+#include <arpa/inet.h>   /* For inet_pton */
 #include "bsdulator/lochs.h"
+#include "bsdulator/lochs_exec.h"
+#include "bsdulator/lochs_ns.h"
 #include "lochs_compose.h"
 
 /* Global jail list - exposed for network module */
@@ -109,8 +115,15 @@ typedef struct {
  * Read the actual JID from BSDulator's jail state file.
  * Returns the JID if found, -1 if not found.
  */
-static int get_bsdulator_jid(const char *jail_name) {
-    FILE *f = fopen(BSDULATOR_JAIL_STATE, "rb");
+static int get_bsdulator_jid(const char *jail_name, const char *root) {
+    /* Inside a container the engine keeps it in the container's /tmp; that
+     * file belongs to the container, so it is read as untrusted data */
+    FILE *f = NULL;
+    if (root && root[0]) {
+        int fd = lochs_open_in_root(root, BSDULATOR_JAIL_STATE, O_RDONLY | O_NOFOLLOW, 0);
+        if (fd >= 0 && !(f = fdopen(fd, "rb"))) close(fd);
+    }
+    if (!f) f = fopen(BSDULATOR_JAIL_STATE, "rb");
     if (!f) return -1;
     
     bsd_jail_header_t header;
@@ -125,12 +138,13 @@ static int get_bsdulator_jid(const char *jail_name) {
     }
     
     /* Read each jail entry looking for our name */
-    for (int i = 0; i < header.jail_count; i++) {
+    for (int i = 0; i < header.jail_count && i < 4096; i++) {
         bsd_jail_entry_t entry;
         if (fread(&entry, sizeof(entry), 1, f) != 1) {
             break;
         }
-        
+        entry.name[sizeof(entry.name) - 1] = '\0';
+
         if (entry.active && strcmp(entry.name, jail_name) == 0) {
             fclose(f);
             return entry.jid;
@@ -211,21 +225,60 @@ static int parse_volume_mapping(const char *str, lochs_volume_t *vol) {
  * Parse environment variable "KEY=value"
  * Returns 0 on success, -1 on error
  */
+/* Environment variable names: [A-Za-z_][A-Za-z0-9_]* */
+static int env_key_valid(const char *key) {
+    if (!key[0]) return 0;
+    for (const char *p = key; *p; p++) {
+        int alpha = (*p >= 'a' && *p <= 'z') || (*p >= 'A' && *p <= 'Z') || *p == '_';
+        int digit = (*p >= '0' && *p <= '9');
+        if (!alpha && !(digit && p != key)) return 0;
+    }
+    return 1;
+}
+
 static int parse_env_var(const char *str, char *key, size_t key_size, char *value, size_t value_size) {
     const char *eq = strchr(str, '=');
     if (!eq) {
         /* Just a key, value is empty */
+        if (strlen(str) >= key_size) return -1;
         safe_strcpy(key, str, key_size);
         value[0] = '\0';
-        return 0;
+        return env_key_valid(key) ? 0 : -1;
     }
     
     size_t klen = (size_t)(eq - str);
-    if (klen >= key_size) klen = key_size - 1;
+    if (klen == 0 || klen >= key_size) return -1;
     memcpy(key, str, klen);
     key[klen] = '\0';
-    
+
     safe_strcpy(value, eq + 1, value_size);
+    return env_key_valid(key) ? 0 : -1;
+}
+
+/* Set a container variable, replacing an earlier one (from the image) of
+ * the same name. -1 if there is no room. */
+static int jail_env_put(lochs_jail_t *jail, const char *key, const char *value) {
+    for (int i = 0; i < jail->env_count; i++) {
+        if (strcmp(jail->env_keys[i], key) == 0) {
+            safe_strcpy(jail->env_values[i], value, sizeof(jail->env_values[0]));
+            return 0;
+        }
+    }
+    if (jail->env_count >= LOCHS_MAX_ENV) return -1;
+    safe_strcpy(jail->env_keys[jail->env_count], key, sizeof(jail->env_keys[0]));
+    safe_strcpy(jail->env_values[jail->env_count], value, sizeof(jail->env_values[0]));
+    jail->env_count++;
+    return 0;
+}
+
+int lochs_jail_env(const lochs_jail_t *jail, lochs_env_t *e) {
+    if (lochs_env_init(e, jail->name) < 0) return -1;
+    for (int i = 0; i < jail->env_count; i++) {
+        if (lochs_env_set(e, jail->env_keys[i], jail->env_values[i]) < 0) {
+            lochs_env_free(e);
+            return -1;
+        }
+    }
     return 0;
 }
 
@@ -314,6 +367,11 @@ static void load_image_metadata(lochs_jail_t *jail, const char *image_path) {
             jail->healthcheck.start_period = atoi(value);
         } else if (strcmp(key, "healthcheck.none") == 0) {
             jail->healthcheck.enabled = 0;
+        } else if (strncmp(key, "env.", 4) == 0 && env_key_valid(key + 4)) {
+            /* The image's ENV: the container's programs get it */
+            if (jail_env_put(jail, key + 4, value) < 0)
+                fprintf(stderr, "Warning: image ENV %s dropped (more than %d variables)\n",
+                        key + 4, LOCHS_MAX_ENV);
         }
     }
     
@@ -407,6 +465,10 @@ int lochs_cmd_create(int argc, char **argv) {
                     if (parse_env_var(optarg, env_keys[env_count], sizeof(env_keys[0]),
                                      env_values[env_count], sizeof(env_values[0])) == 0) {
                         env_count++;
+                    } else {
+                        fprintf(stderr, "Error: invalid environment variable '%s' "
+                                "(name must match [A-Za-z_][A-Za-z0-9_]*)\n", optarg);
+                        return 1;
                     }
                 }
                 break;
@@ -498,12 +560,32 @@ int lochs_cmd_create(int argc, char **argv) {
     }
     
     name = argv[optind];
-    
+
+    if (!lochs_valid_name(name)) {
+        lochs_reject_name("container name", name);
+        return 1;
+    }
+    if (!lochs_valid_image_ref(image)) {
+        fprintf(stderr, "Error: invalid image reference '%s'\n", image);
+        return 1;
+    }
+    if (network && !lochs_valid_name(network)) {
+        lochs_reject_name("network name", network);
+        return 1;
+    }
+    if (ip) {
+        struct in_addr probe;
+        if (inet_pton(AF_INET, ip, &probe) != 1) {
+            fprintf(stderr, "Error: invalid IPv4 address '%s'\n", ip);
+            return 1;
+        }
+    }
+
     if (lochs_jail_find(name) != NULL) {
         fprintf(stderr, "Error: container '%s' already exists\n", name);
         return 1;
     }
-    
+
     /* Determine root path */
     char root_path[LOCHS_MAX_PATH];
     if (path) {
@@ -587,11 +669,14 @@ int lochs_cmd_create(int argc, char **argv) {
         jail.volumes[i] = volumes[i];
     }
     
-    /* Copy environment variables */
-    jail.env_count = env_count;
+    /* Environment variables: -e over the image's ENV */
     for (int i = 0; i < env_count; i++) {
-        safe_strcpy(jail.env_keys[i], env_keys[i], sizeof(jail.env_keys[0]));
-        safe_strcpy(jail.env_values[i], env_values[i], sizeof(jail.env_values[0]));
+        if (jail_env_put(&jail, env_keys[i], env_values[i]) < 0) {
+            fprintf(stderr, "Error: too many environment variables (at most %d, "
+                    "the image's ENV included)\n", LOCHS_MAX_ENV);
+            lochs_storage_destroy_container(&jail);
+            return 1;
+        }
     }
     
     /* Store network */
@@ -692,35 +777,30 @@ int lochs_cmd_create(int argc, char **argv) {
  * Start port forwarding using socat
  * Returns PID of forwarder process, or -1 on error
  */
-static pid_t start_port_forward(int host_port, int container_port, const char *protocol) {
-    char cmd[512];
-    
-    /* Use socat for port forwarding */
+static pid_t start_port_forward(int host_port, int container_port, const char *protocol,
+                                const char *target_ip) {
     /* TCP: socat TCP-LISTEN:host,fork,reuseaddr TCP:127.0.0.1:container */
     /* UDP: socat UDP-LISTEN:host,fork,reuseaddr UDP:127.0.0.1:container */
-    
-    if (strcmp(protocol, "udp") == 0) {
-        snprintf(cmd, sizeof(cmd),
-            "socat UDP-LISTEN:%d,fork,reuseaddr UDP:127.0.0.1:%d &"
-            " echo $!",
-            host_port, container_port);
-    } else {
-        snprintf(cmd, sizeof(cmd),
-            "socat TCP-LISTEN:%d,fork,reuseaddr TCP:127.0.0.1:%d &"
-            " echo $!",
-            host_port, container_port);
-    }
-    
-    FILE *fp = popen(cmd, "r");
-    if (!fp) return -1;
-    
-    pid_t pid = 0;
-    if (fscanf(fp, "%d", &pid) != 1) {
-        pid = -1;
-    }
-    pclose(fp);
-    
-    return pid;
+    char listen_spec[64], connect_spec[64];
+    int udp = (strcmp(protocol, "udp") == 0);
+
+    /* su=nobody: the forwarder gives up root once it is listening (it
+     * handles traffic from the network) */
+    snprintf(listen_spec, sizeof(listen_spec), "%s-LISTEN:%d,fork,reuseaddr,su=nobody",
+             udp ? "UDP" : "TCP", host_port);
+    snprintf(connect_spec, sizeof(connect_spec), "%s:%s:%d",
+             udp ? "UDP" : "TCP", target_ip ? target_ip : "127.0.0.1", container_port);
+
+    const char *argv[] = { "socat", listen_spec, connect_spec, NULL };
+    int pid = lochs_run(argv, LOCHS_RUN_NOWAIT | LOCHS_RUN_DETACH);
+    return pid > 0 ? (pid_t)pid : -1;
+}
+
+/* Build "<jail path><suffix>" into buf. */
+static const char *jail_subpath(char *buf, size_t size,
+                                const lochs_jail_t *jail, const char *suffix) {
+    snprintf(buf, size, "%s%s", jail->path, suffix);
+    return buf;
 }
 
 /*
@@ -738,72 +818,66 @@ static void stop_port_forward(pid_t pid) {
  * Called from lochs_cmd_start() after overlay mount.
  */
 static int lochs_devfs_setup(lochs_jail_t *jail) {
-    char cmd[2048];
-    int r;
+    /*
+     * Everything here is a path inside the container, which it may have
+     * changed while it ran: resolved inside its root (lochs_ns.h), made
+     * as container root, and mounted onto the very file that was opened.
+     */
+    const char *root = jail->path;
 
-    /* Create /dev directory tree */
-    snprintf(cmd, sizeof(cmd), "mkdir -p '%s/dev/pts'", jail->path);
-    r = system(cmd);
-    if (r != 0) {
-        fprintf(stderr, "Warning: failed to create /dev directories\n");
+    lochs_croot_enter();
+    lochs_mkdir_in_root(root, "/dev", 0755);
+    lochs_owner_writable_in_root(root, "/dev");
+    int dirs = lochs_mkdir_in_root(root, "/dev/pts", 0755);
+    if (dirs == 0) dirs = lochs_mkdir_in_root(root, "/dev/shm", 01777);
+    if (dirs == 0) dirs = lochs_mkdir_in_root(root, "/proc", 0555);
+    lochs_croot_leave();
+    if (dirs != 0) {
+        fprintf(stderr, "Warning: failed to create /dev directories: %s\n", strerror(errno));
         return -1;
     }
-    snprintf(cmd, sizeof(cmd), "mkdir -p '%s/dev/fd'", jail->path);
-    r = system(cmd); (void)r;
-    snprintf(cmd, sizeof(cmd), "mkdir -p '%s/dev/shm'", jail->path);
-    r = system(cmd); (void)r;
 
     /* Bind-mount standard devices from host */
     static const char *devices[] = {
         "null", "zero", "random", "urandom", "tty", NULL
     };
     for (int i = 0; devices[i]; i++) {
-        /* Create target file for bind mount */
-        snprintf(cmd, sizeof(cmd), "touch '%s/dev/%s' 2>/dev/null",
-            jail->path, devices[i]);
-        r = system(cmd); (void)r;
-        /* Bind mount from host */
-        snprintf(cmd, sizeof(cmd), "mount --bind /dev/%s '%s/dev/%s' 2>/dev/null",
-            devices[i], jail->path, devices[i]);
-        r = system(cmd);
-        if (r != 0) {
-            fprintf(stderr, "  Warning: failed to mount /dev/%s\n", devices[i]);
-        }
+        char host_dev[64];
+        snprintf(host_dev, sizeof(host_dev), "/dev/%s", devices[i]);
+        if (lochs_bind_file_in_root(host_dev, root, host_dev) != 0)
+            fprintf(stderr, "  Warning: failed to mount /dev/%s: %s\n", devices[i], strerror(errno));
     }
 
-    /* Mount devpts for PTY support */
-    snprintf(cmd, sizeof(cmd),
-        "mount -t devpts devpts '%s/dev/pts' -o newinstance,ptmxmode=0666 2>/dev/null",
-        jail->path);
-    r = system(cmd); (void)r;
+    /* devpts for PTY support */
+    if (lochs_mount_in_root("devpts", root, "/dev/pts", 1, "devpts", 0,
+                            "newinstance,ptmxmode=0666") != 0)
+        fprintf(stderr, "  Warning: failed to mount /dev/pts: %s\n", strerror(errno));
 
-    /* Create /dev/ptmx symlink */
-    snprintf(cmd, sizeof(cmd), "ln -sf pts/ptmx '%s/dev/ptmx' 2>/dev/null", jail->path);
-    r = system(cmd); (void)r;
+    lochs_croot_enter();
+    /* Older lochs made /dev/fd a directory, and the link went inside it */
+    {
+        int fd = lochs_open_in_root(root, "/dev/fd", O_PATH | O_NOFOLLOW, 0);
+        struct stat st;
+        if (fd >= 0 && fstat(fd, &st) == 0 && S_ISDIR(st.st_mode)) {
+            lochs_unlink_in_root(root, "/dev/fd/fd", 0);
+            lochs_unlink_in_root(root, "/dev/fd", 1);
+        }
+        if (fd >= 0) close(fd);
+    }
+    /* /dev/ptmx and convenience symlinks */
+    static const char *links[][2] = {
+        { "pts/ptmx",         "/dev/ptmx" },
+        { "/proc/self/fd",    "/dev/fd" },
+        { "/proc/self/fd/0",  "/dev/stdin" },
+        { "/proc/self/fd/1",  "/dev/stdout" },
+        { "/proc/self/fd/2",  "/dev/stderr" },
+    };
+    for (size_t i = 0; i < sizeof(links) / sizeof(links[0]); i++)
+        lochs_symlink_in_root(links[i][0], root, links[i][1]);
+    lochs_croot_leave();
 
-    /* Create convenience symlinks (one at a time to avoid buffer overflow) */
-    snprintf(cmd, sizeof(cmd),
-        "ln -sf /proc/self/fd '%s/dev/fd' 2>/dev/null", jail->path);
-    r = system(cmd); (void)r;
-    snprintf(cmd, sizeof(cmd),
-        "ln -sf /proc/self/fd/0 '%s/dev/stdin' 2>/dev/null", jail->path);
-    r = system(cmd); (void)r;
-    snprintf(cmd, sizeof(cmd),
-        "ln -sf /proc/self/fd/1 '%s/dev/stdout' 2>/dev/null", jail->path);
-    r = system(cmd); (void)r;
-    snprintf(cmd, sizeof(cmd),
-        "ln -sf /proc/self/fd/2 '%s/dev/stderr' 2>/dev/null", jail->path);
-    r = system(cmd); (void)r;
-
-    /* Mount /proc if not already present */
-    snprintf(cmd, sizeof(cmd),
-        "mkdir -p '%s/proc'", jail->path);
-    r = system(cmd); (void)r;
-    snprintf(cmd, sizeof(cmd),
-        "mount -t proc proc '%s/proc' 2>/dev/null", jail->path);
-    r = system(cmd); (void)r;
-
-    printf("  Devices: /dev mounted\n");
+    /* /proc is mounted by the container's PID 1 (lochs_ns.c), so it
+     * shows the container's processes and not the host's */
     return 0;
 }
 
@@ -812,26 +886,14 @@ static int lochs_devfs_setup(lochs_jail_t *jail) {
  * Called from lochs_cmd_stop() before unmounting volumes/overlay.
  */
 static void lochs_devfs_teardown(lochs_jail_t *jail) {
-    char cmd[2048];
-    int r;
 
-    /* Unmount /proc */
-    snprintf(cmd, sizeof(cmd), "umount '%s/proc' 2>/dev/null", jail->path);
-    r = system(cmd); (void)r;
-
-    /* Unmount devpts */
-    snprintf(cmd, sizeof(cmd), "umount '%s/dev/pts' 2>/dev/null", jail->path);
-    r = system(cmd); (void)r;
-
-    /* Unmount individual devices */
-    static const char *devices[] = {
-        "null", "zero", "random", "urandom", "tty", NULL
+    /* Unmount /proc, devpts, then the individual devices */
+    static const char *targets[] = {
+        "/proc", "/dev/pts", "/dev/null", "/dev/zero", "/dev/random",
+        "/dev/urandom", "/dev/tty", NULL
     };
-    for (int i = 0; devices[i]; i++) {
-        snprintf(cmd, sizeof(cmd), "umount '%s/dev/%s' 2>/dev/null",
-            jail->path, devices[i]);
-        r = system(cmd); (void)r;
-    }
+    for (int i = 0; targets[i]; i++)
+        lochs_umount_in_root(jail->path, targets[i]);
 
     printf("  Devices: /dev unmounted\n");
 }
@@ -869,15 +931,69 @@ int lochs_cmd_start(int argc, char **argv) {
     
     printf("Starting container '%s'...\n", name);
     
+    /*
+     * The container's id range (user namespace). With idmapped layers each
+     * container has its own and the layers keep container ids on disk;
+     * otherwise all share LOCHS_ID_BASE and the layers are chown-shifted
+     * into it (see lochs_ns.c).
+     */
+    lochs_storage_lockdown();
+    int layered = jail->image_path[0] && jail->merged_path[0];
+    int overlay = layered && jail->storage_backend != LOCHS_STORAGE_ZFS;
+    int idmapped = overlay && lochs_idmap_supported();
+    uid_t ids = idmapped ? lochs_ids_alloc(jail->name) : (uid_t)LOCHS_ID_BASE;
+    if (overlay && !idmapped)
+        fprintf(stderr, "Note: this kernel cannot mount idmapped layers (Linux 5.19+); "
+                        "'%s' shares id range %d with other containers\n", name, LOCHS_ID_BASE);
+    if (layered) {
+        lochs_image_ids(jail->image_path, idmapped ? 0 : (uid_t)LOCHS_ID_BASE);
+        if (jail->diff_path[0]) {
+            if (idmapped) lochs_idshift_tree(jail->diff_path, LOCHS_ID_BASE, 0);
+            else lochs_idshift_tree(jail->diff_path, 0, LOCHS_ID_BASE);
+        }
+    } else if (jail->path[0]) {
+        lochs_image_ids(jail->path, LOCHS_ID_BASE);
+    }
+    lochs_ns_set_base(jail->name, ids);
+    lochs_croot_set(ids);
+
     /* Mount overlay filesystem if using COW storage */
     if (jail->image_path[0] && jail->merged_path[0]) {
-        if (lochs_storage_mount_container(jail) != 0) {
+        int mr;
+        if (idmapped) {
+            /* A mount left from before (another range, or none) is
+             * replaced, never reused */
+            umount2(jail->merged_path, MNT_DETACH);
+            char cdir[LOCHS_MAX_PATH];
+            snprintf(cdir, sizeof(cdir), "%s", jail->diff_path);
+            char *slash = strrchr(cdir, '/');
+            if (slash) *slash = '\0';
+            mr = lochs_idmap_mount_overlay(jail->name, ids, jail->image_path, cdir,
+                                           jail->merged_path);
+            if (mr == 0) jail->overlay_mounted = 1;
+        } else {
+            mr = lochs_storage_mount_container(jail);
+        }
+        if (mr != 0) {
             fprintf(stderr, "Error: failed to mount container filesystem\n");
             return 1;
         }
-        printf("  Overlay: mounted\n");
+        if (idmapped)
+            printf("  Overlay: mounted (ids %u-%u)\n", (unsigned)ids,
+                   (unsigned)(ids + LOCHS_ID_COUNT - 1));
+        else
+            printf("  Overlay: mounted\n");
     }
     
+    /* Without a lochs network, the container gets its own network
+     * namespace and IP; -p forwards to that IP */
+    if (!jail->network[0]) {
+        if (lochs_ns_net_up(jail->name, jail->netns, sizeof(jail->netns)) == 0)
+            printf("  Network: %s (%s)\n", jail->netns, lochs_ns_ip(jail->name));
+        else
+            fprintf(stderr, "Warning: could not create a network namespace for '%s'\n", name);
+    }
+
     /* Set up network if configured */
     if (jail->network[0]) {
         lochs_networks_load();
@@ -916,9 +1032,6 @@ int lochs_cmd_start(int argc, char **argv) {
         printf("Mounting volumes...\n");
         for (int i = 0; i < jail->volume_count; i++) {
             lochs_volume_t *v = &jail->volumes[i];
-            char mount_point[2048];
-            char mount_cmd[4096];
-
             /* Skip volumes that couldn't be resolved */
             if (v->host_path[0] == '\0') {
                 fprintf(stderr, "  Warning: skipping unresolved volume '%s'\n",
@@ -926,51 +1039,101 @@ int lochs_cmd_start(int argc, char **argv) {
                 continue;
             }
 
-            /* Create mount point in container */
-            snprintf(mount_point, sizeof(mount_point), "%s%s", jail->path, v->container_path);
-            snprintf(mount_cmd, sizeof(mount_cmd), "mkdir -p '%s'", mount_point);
-            int r = system(mount_cmd);
-            (void)r;
+            /* Create mount point in container (resolved inside it) */
+            lochs_croot_enter();
+            int mk = lochs_mkdir_in_root(jail->path, v->container_path, 0755);
+            lochs_croot_leave();
+            if (mk != 0) {
+                fprintf(stderr, "  Warning: no mount point %s in the container: %s\n",
+                        v->container_path, strerror(errno));
+                continue;
+            }
 
-            /* Bind mount the host path */
-            snprintf(mount_cmd, sizeof(mount_cmd),
-                "mount --bind '%s' '%s'", v->host_path, mount_point);
-            if (system(mount_cmd) == 0) {
-                if (v->volume_name[0]) {
-                    printf("  %s (%s) -> %s%s\n", v->volume_name, v->host_path,
-                           v->container_path, v->readonly ? " (ro)" : "");
+            /*
+             * Ownership (see lochs_ns.c). A named volume keeps container
+             * ids on disk, like the layers, and is mounted idmapped into
+             * the container's range. A host directory is mapped to its
+             * owner only: that host user is container root there, so the
+             * container gets no more than the owner's rights (nosuid,
+             * nodev). One owned by host root keeps host ids: mapping it
+             * would make container root host root in it.
+             */
+            const char *how = "";
+            int done = 0;
+            if (v->volume_name[0]) {
+                char key[160];
+                snprintf(key, sizeof(key), "volume.%s", v->volume_name);
+                if (idmapped) {
+                    lochs_tree_ids(key, v->host_path, 0);
+                    done = lochs_idmap_bind_in_root(v->host_path, jail->path, v->container_path,
+                                                    0, 0, ids, LOCHS_ID_COUNT, v->readonly, 0) == 0;
+                    if (!done)
+                        fprintf(stderr, "  Warning: cannot idmap volume '%s' (%s)\n",
+                                v->volume_name, strerror(errno));
                 } else {
-                    printf("  %s -> %s%s\n", v->host_path, v->container_path,
-                           v->readonly ? " (ro)" : "");
-                }
-
-                /* Make read-only if requested */
-                if (v->readonly) {
-                    snprintf(mount_cmd, sizeof(mount_cmd),
-                        "mount -o remount,ro,bind '%s'", mount_point);
-                    r = system(mount_cmd);
-                    (void)r;
+                    lochs_tree_ids(key, v->host_path, LOCHS_ID_BASE);
                 }
             } else {
-                fprintf(stderr, "  Warning: Failed to mount %s\n", v->host_path);
+                struct stat vst;
+                if (stat(v->host_path, &vst) != 0) {
+                    fprintf(stderr, "  Warning: %s: %s\n", v->host_path, strerror(errno));
+                } else if (idmapped && vst.st_uid != 0) {
+                    done = lochs_idmap_bind_in_root(v->host_path, jail->path, v->container_path,
+                                                    vst.st_uid, vst.st_gid, ids, 1, v->readonly, 1) == 0;
+                    if (done)
+                        how = " (its owner is container root)";
+                    else
+                        how = " (host ids: the filesystem cannot be idmapped)";
+                } else if (idmapped) {
+                    how = " (host ids: owned by host root)";
+                }
+            }
+
+            if (!done) {
+                if (lochs_mount_in_root(v->host_path, jail->path, v->container_path, 1,
+                                        NULL, MS_BIND, NULL) != 0) {
+                    fprintf(stderr, "  Warning: Failed to mount %s: %s\n", v->host_path,
+                            strerror(errno));
+                    continue;
+                }
+                /* Make read-only if requested */
+                if (v->readonly &&
+                    lochs_remount_in_root(jail->path, v->container_path,
+                                          MS_BIND | MS_RDONLY) != 0)
+                    fprintf(stderr, "  Warning: %s is not read-only: %s\n", v->container_path,
+                            strerror(errno));
+                done = 1;
+            }
+            if (v->volume_name[0]) {
+                printf("  %s (%s) -> %s%s\n", v->volume_name, v->host_path,
+                       v->container_path, v->readonly ? " (ro)" : "");
+            } else {
+                printf("  %s -> %s%s%s\n", v->host_path, v->container_path,
+                       v->readonly ? " (ro)" : "", how);
             }
         }
     }
     
-    /* Apply cgroup resource limits before starting the jail */
-    if (jail->cpus_millicores > 0 || jail->memory_limit > 0 ||
-        jail->pids_limit > 0 || jail->cpu_weight > 0) {
-        lochs_cgroup_apply_limits(jail);
-    }
+    /* Resource limits (defaults unless set): before the namespaces, whose
+     * holder joins the cgroup, as does every bsdulator run that joins it */
+    lochs_cgroup_apply_limits(jail);
 
     /* Write environment file for container */
     if (jail->env_count > 0) {
-        char env_file[2048];
-        snprintf(env_file, sizeof(env_file), "%s/.lochs_env", jail->path);
-        FILE *ef = fopen(env_file, "w");
+        /* lochs' own file: whatever the container left there goes */
+        lochs_croot_enter();
+        lochs_unlink_in_root(jail->path, "/.lochs_env", 0);
+        int efd = lochs_open_in_root(jail->path, "/.lochs_env",
+                                     O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0644);
+        lochs_croot_leave();
+        FILE *ef = efd >= 0 ? fdopen(efd, "w") : NULL;
+        if (efd >= 0 && !ef) close(efd);
         if (ef) {
             for (int i = 0; i < jail->env_count; i++) {
-                fprintf(ef, "export %s='%s'\n", jail->env_keys[i], jail->env_values[i]);
+                /* Quote the value so the jail's shell reads it literally */
+                fprintf(ef, "export %s=", jail->env_keys[i]);
+                lochs_fprint_shell_quoted(ef, jail->env_values[i]);
+                fputc('\n', ef);
             }
             fclose(ef);
             printf("Environment: %d variable(s) set\n", jail->env_count);
@@ -979,6 +1142,20 @@ int lochs_cmd_start(int argc, char **argv) {
 
     /* Set up /dev devices inside the container */
     lochs_devfs_setup(jail);
+
+    /* The container's own user, PID, mount, UTS and IPC namespaces: every
+     * bsdulator run below joins them */
+    if (lochs_ns_start(jail->name, jail->path) < 0)
+        fprintf(stderr, "Warning: could not create namespaces for '%s'; running without them\n", name);
+    char ns_arg[16];
+
+    /* The engine keeps its jail registry in the container's /tmp (its
+     * tracer runs inside): one left from the last run is stale */
+    {
+        lochs_croot_enter();
+        lochs_unlink_in_root(jail->path, BSDULATOR_JAIL_STATE, 0);
+        lochs_croot_leave();
+    }
 
     /*
      * Build the jail command using binaries FROM THE CONTAINER IMAGE.
@@ -993,57 +1170,66 @@ int lochs_cmd_start(int argc, char **argv) {
      * BEFORE launching bsdulator, so the jail and all its processes
      * inherit the resource limits.
      *
-     * Format: ./bsdulator [--netns <ns>] <ld-elf.so.1> <jail> -c name=X path=Y persist
+     * Format: bsdulator [--netns <ns>] <ld-elf.so.1> <jail> -c name=X path=Y persist
+     *
+     * Each value is its own argument (no shell), and the child joins the
+     * cgroup itself before exec when limits are active.
      */
-    char cmd[4096];
-    int pos = 0;
+    char ld_path[LOCHS_MAX_PATH + 32], jail_bin[LOCHS_MAX_PATH + 32];
+    char name_arg[LOCHS_MAX_NAME + 8], path_arg[LOCHS_MAX_PATH + 8];
+    char ip_arg[128], cgroup_procs[LOCHS_MAX_NAME + 64];
+    const char *jargv[20];
+    int ja = 0;
 
-    /* Prefix with cgroup migration if resource limits are active */
-    if (jail->cgroup_applied) {
-        pos = snprintf(cmd, sizeof(cmd),
-            "echo $$ > /sys/fs/cgroup/lochs/%s/cgroup.procs && ",
-            jail->name);
-    }
+    jail_subpath(ld_path, sizeof(ld_path), jail, "/libexec/ld-elf.so.1");
+    jail_subpath(jail_bin, sizeof(jail_bin), jail, "/usr/sbin/jail");
+    snprintf(name_arg, sizeof(name_arg), "name=%s", jail->name);
+    snprintf(path_arg, sizeof(path_arg), "path=%s", jail->path);
 
-    /* Start with bsdulator and optional netns */
+    jargv[ja++] = lochs_bsdulator_path();
+    /* Resolve FreeBSD paths (libraries, ld-elf) against this container */
+    jargv[ja++] = "-r";
+    jargv[ja++] = jail->path;
+    lochs_ns_add_args(jail->name, jargv, &ja, ns_arg, sizeof(ns_arg));
     if (jail->netns[0]) {
-        pos += snprintf(cmd + pos, sizeof(cmd) - (size_t)pos,
-            "./bsdulator --netns %s %s/libexec/ld-elf.so.1 %s/usr/sbin/jail -c name=%s path=%s",
-            jail->netns,
-            jail->path,
-            jail->path,
-            jail->name,
-            jail->path);
-    } else {
-        pos += snprintf(cmd + pos, sizeof(cmd) - (size_t)pos,
-            "./bsdulator %s/libexec/ld-elf.so.1 %s/usr/sbin/jail -c name=%s path=%s",
-            jail->path,
-            jail->path,
-            jail->name,
-            jail->path);
+        jargv[ja++] = "--netns";
+        jargv[ja++] = jail->netns;
     }
-    
+    jargv[ja++] = ld_path;
+    jargv[ja++] = jail_bin;
+    jargv[ja++] = "-c";
+    jargv[ja++] = name_arg;
+    jargv[ja++] = path_arg;
     if (jail->ip4_addr[0]) {
-        pos += snprintf(cmd + pos, sizeof(cmd) - (size_t)pos, 
-            " ip4.addr=%s", jail->ip4_addr);
+        snprintf(ip_arg, sizeof(ip_arg), "ip4.addr=%s", jail->ip4_addr);
+        jargv[ja++] = ip_arg;
     }
-    
-    if (jail->vnet) {
-        pos += snprintf(cmd + pos, sizeof(cmd) - (size_t)pos, " vnet");
+    if (jail->vnet) jargv[ja++] = "vnet";
+    jargv[ja++] = "persist";
+    jargv[ja] = NULL;
+
+    snprintf(cgroup_procs, sizeof(cgroup_procs),
+             "/sys/fs/cgroup/lochs/%s/cgroup.procs", jail->name);
+
+    /* The jail and its CMD get the container's environment, none of ours */
+    lochs_env_t cenv;
+    if (lochs_jail_env(jail, &cenv) < 0) {
+        fprintf(stderr, "Failed to start container '%s': out of memory\n", name);
+        return 1;
     }
-    
-    snprintf(cmd + pos, sizeof(cmd) - (size_t)pos, " persist");
-    
-    int ret = system(cmd);
-    
-    /* system() returns wait status; check if command exited normally */
-    if (ret == -1) {
-        fprintf(stderr, "Failed to start container '%s': system() error\n", name);
+    lochs_set_child_env(cenv.v);
+
+    int ret = lochs_run_in_cgroup(jargv,
+                                  jail->cgroup_applied ? cgroup_procs : NULL, 0);
+    lochs_set_child_env(NULL);   /* host helpers (port forwarders) next */
+    if (ret < 0) {
+        lochs_env_free(&cenv);
+        fprintf(stderr, "Failed to start container '%s': could not run bsdulator\n", name);
         return 1;
     }
     
     /* Get the actual JID from BSDulator's jail state */
-    int actual_jid = get_bsdulator_jid(jail->name);
+    int actual_jid = get_bsdulator_jid(jail->name, jail->path);
     if (actual_jid > 0) {
         jail->jid = actual_jid;
     } else {
@@ -1059,7 +1245,8 @@ int lochs_cmd_start(int argc, char **argv) {
         printf("Setting up port forwarding...\n");
         for (int i = 0; i < jail->port_count; i++) {
             lochs_port_map_t *p = &jail->ports[i];
-            p->forwarder_pid = start_port_forward(p->host_port, p->container_port, p->protocol);
+            p->forwarder_pid = start_port_forward(p->host_port, p->container_port, p->protocol,
+                                                  lochs_ns_ip(jail->name));
             if (p->forwarder_pid > 0) {
                 printf("  %d -> %d/%s (pid=%d)\n", 
                        p->host_port, p->container_port, p->protocol, p->forwarder_pid);
@@ -1076,29 +1263,36 @@ int lochs_cmd_start(int argc, char **argv) {
     if (jail->cmd[0]) {
         printf("Running CMD: %s\n", jail->cmd);
 
-        /* Build the exec command with cgroup migration if active */
-        char exec_cmd[4096];
-        int epos = 0;
+        /* Run CMD in the background through the jail's own /bin/sh, so
+         * the host never parses it; join the cgroup first if active. */
+        char jexec_bin[LOCHS_MAX_PATH + 32];
+        const char *cargv[20];
+        int ca = 0;
 
-        if (jail->cgroup_applied) {
-            epos = snprintf(exec_cmd, sizeof(exec_cmd),
-                "echo $$ > /sys/fs/cgroup/lochs/%s/cgroup.procs && ",
-                jail->name);
-        }
-
+        jail_subpath(jexec_bin, sizeof(jexec_bin), jail, "/usr/sbin/jexec");
+        cargv[ca++] = lochs_bsdulator_path();
+        cargv[ca++] = "-r";
+        cargv[ca++] = jail->path;
+        lochs_ns_add_args(jail->name, cargv, &ca, ns_arg, sizeof(ns_arg));
         if (jail->netns[0]) {
-            snprintf(exec_cmd + epos, sizeof(exec_cmd) - (size_t)epos,
-                "./bsdulator --netns %s %s/libexec/ld-elf.so.1 %s/usr/sbin/jexec %s %s &",
-                jail->netns, jail->path, jail->path, jail->name, jail->cmd);
-        } else {
-            snprintf(exec_cmd + epos, sizeof(exec_cmd) - (size_t)epos,
-                "./bsdulator %s/libexec/ld-elf.so.1 %s/usr/sbin/jexec %s %s &",
-                jail->path, jail->path, jail->name, jail->cmd);
+            cargv[ca++] = "--netns";
+            cargv[ca++] = jail->netns;
         }
+        cargv[ca++] = ld_path;
+        cargv[ca++] = jexec_bin;
+        cargv[ca++] = jail->name;
+        cargv[ca++] = "/bin/sh";
+        cargv[ca++] = "-c";
+        cargv[ca++] = jail->cmd;
+        cargv[ca] = NULL;
 
-        int cmd_ret = system(exec_cmd);
-        (void)cmd_ret;
+        lochs_set_child_env(cenv.v);
+        if (lochs_run_in_cgroup(cargv, jail->cgroup_applied ? cgroup_procs : NULL,
+                                LOCHS_RUN_NOWAIT | LOCHS_RUN_DETACH) < 0)
+            fprintf(stderr, "  Warning: failed to launch CMD\n");
+        lochs_set_child_env(NULL);
     }
+    lochs_env_free(&cenv);
 
     /* Start health check monitor if configured */
     if (jail->healthcheck.enabled && jail->healthcheck.cmd[0]) {
@@ -1168,13 +1362,7 @@ int lochs_cmd_stop(int argc, char **argv) {
         printf("Unmounting volumes...\n");
         for (int i = jail->volume_count - 1; i >= 0; i--) {
             lochs_volume_t *v = &jail->volumes[i];
-            char mount_point[2048];
-            char umount_cmd[4096];
-
-            snprintf(mount_point, sizeof(mount_point), "%s%s", jail->path, v->container_path);
-            snprintf(umount_cmd, sizeof(umount_cmd), "umount '%s' 2>/dev/null", mount_point);
-            int r = system(umount_cmd);
-            (void)r;
+            lochs_umount_in_root(jail->path, v->container_path);
         }
     }
     
@@ -1183,15 +1371,25 @@ int lochs_cmd_stop(int argc, char **argv) {
         lochs_network_teardown_container(name);
     }
 
-    /* Use jail -r from the container image */
-    char cmd[4096];
-    snprintf(cmd, sizeof(cmd),
-        "./bsdulator %s/libexec/ld-elf.so.1 %s/usr/sbin/jail -r %s",
-        jail->path,
-        jail->path,
-        jail->name);
+    /*
+     * No "jail -r" here: it would run the container's own /usr/sbin/jail
+     * (which container root can replace) as host root. The jail exists
+     * only in the engine's registry inside the container, which ending
+     * the container's namespaces and a fresh registry at start take care
+     * of.
+     */
+    int ret = 0;
 
-    int ret = system(cmd);
+    /* Ends every process still in the container */
+    lochs_ns_stop(jail->name);
+
+    /* Volumes are mounts inside the overlay: off before it */
+    for (int i = 0; i < jail->volume_count; i++)
+        lochs_umount_in_root(jail->path, jail->volumes[i].container_path);
+    if (!jail->network[0] && strncmp(jail->netns, "lochs-", 6) == 0) {
+        lochs_ns_net_down(jail->name);
+        jail->netns[0] = '\0';
+    }
 
     if (ret == 0) {
         jail->state = JAIL_STATE_STOPPED;
@@ -1204,16 +1402,15 @@ int lochs_cmd_stop(int argc, char **argv) {
         fprintf(stderr, "Warning: jail -r returned error, but marking as stopped\n");
     }
 
-    /* Clean up cgroup resource limits */
-    if (jail->cgroup_applied) {
-        lochs_cgroup_cleanup(jail);
-    }
+    /* The container's cgroup, and anything still in it */
+    lochs_cgroup_cleanup(jail);
 
     /* Unmount overlay filesystem */
     if (jail->overlay_mounted) {
         lochs_storage_unmount_container(jail);
         printf("  Overlay: unmounted\n");
     }
+    lochs_idmap_unmount(jail->name);
     
     /* Save state */
     lochs_state_save();
@@ -1259,6 +1456,7 @@ int lochs_cmd_rm(int argc, char **argv) {
     
     /* Destroy container storage (overlay directories) */
     lochs_storage_destroy_container(jail);
+    lochs_ids_free(name);
     
     if (lochs_jail_remove(name) == 0) {
         printf("Removed container '%s'\n", name);
@@ -1297,41 +1495,59 @@ int lochs_cmd_exec(int argc, char **argv) {
     }
     
     /*
-     * Build jexec command using binaries FROM THE CONTAINER IMAGE.
-     * 
-     * If container has network namespace, pass --netns to bsdulator.
-     * Format: ./bsdulator [--netns <ns>] <ld-elf.so.1> <jexec> <jail-name> <command...>
+     * Run jexec using binaries FROM THE CONTAINER IMAGE, passing the
+     * user's command and arguments through unchanged (no host shell).
+     * Format: bsdulator [--netns <ns>] <ld-elf.so.1> <jexec> <jail-name> <command...>
      */
-    char cmd[4096];
-    int pos;
-    
+    char ld_path[LOCHS_MAX_PATH + 32], jexec_bin[LOCHS_MAX_PATH + 32];
+    jail_subpath(ld_path, sizeof(ld_path), jail, "/libexec/ld-elf.so.1");
+    jail_subpath(jexec_bin, sizeof(jexec_bin), jail, "/usr/sbin/jexec");
+
+    const char **eargv = calloc((size_t)argc + 12, sizeof(*eargv));
+    char ns_arg[16];
+    if (!eargv) {
+        fprintf(stderr, "Error: out of memory\n");
+        return 1;
+    }
+    int ea = 0;
+    eargv[ea++] = lochs_bsdulator_path();
+    eargv[ea++] = "-r";
+    eargv[ea++] = jail->path;
+    lochs_ns_add_args(jail->name, eargv, &ea, ns_arg, sizeof(ns_arg));
     if (jail->netns[0]) {
-        pos = snprintf(cmd, sizeof(cmd),
-            "./bsdulator --netns %s %s/libexec/ld-elf.so.1 %s/usr/sbin/jexec %s",
-            jail->netns,
-            jail->path,
-            jail->path,
-            jail->name);
-    } else {
-        pos = snprintf(cmd, sizeof(cmd),
-            "./bsdulator %s/libexec/ld-elf.so.1 %s/usr/sbin/jexec %s",
-            jail->path,
-            jail->path,
-            jail->name);
+        eargv[ea++] = "--netns";
+        eargv[ea++] = jail->netns;
     }
-    
-    /* Add the command and arguments */
-    for (int i = 2; i < argc && pos < (int)sizeof(cmd) - 1; i++) {
-        pos += snprintf(cmd + pos, sizeof(cmd) - (size_t)pos, " %s", argv[i]);
+    eargv[ea++] = ld_path;
+    eargv[ea++] = jexec_bin;
+    eargv[ea++] = jail->name;
+    for (int i = 2; i < argc; i++)
+        eargv[ea++] = argv[i];
+    eargv[ea] = NULL;
+
+    /* Show output and append it to the container's log */
+    char log_path[LOCHS_MAX_NAME + 64];
+    mkdir("/var/lib/lochs", 0755);
+    mkdir("/var/lib/lochs/logs", 0755);
+    snprintf(log_path, sizeof(log_path), "/var/lib/lochs/logs/%s.log", jail->name);
+
+    /* The container's environment, none of the caller's */
+    lochs_env_t cenv;
+    if (lochs_jail_env(jail, &cenv) < 0) {
+        free(eargv);
+        fprintf(stderr, "Error: out of memory\n");
+        return 1;
     }
-    
-    /* Capture output to log file as well as displaying it */
-    char log_cmd[4200];
-    snprintf(log_cmd, sizeof(log_cmd), 
-        "mkdir -p /var/lib/lochs/logs && %s 2>&1 | tee -a /var/lib/lochs/logs/%s.log",
-        cmd, name);
-    
-    return system(log_cmd);
+    lochs_set_child_env(cenv.v);
+    int ret = lochs_run_tee(eargv, log_path);
+    lochs_set_child_env(NULL);
+    lochs_env_free(&cenv);
+    free(eargv);
+    if (ret < 0) {
+        fprintf(stderr, "Error: could not run bsdulator\n");
+        return 1;
+    }
+    return ret;
 }
 
 /*
@@ -1347,7 +1563,7 @@ int lochs_cmd_ps(int argc, char **argv) {
     for (int i = 0; i < jail_count; i++) {
         lochs_jail_t *j = &jails[i];
         if (j->state == JAIL_STATE_RUNNING) {
-            int actual_jid = get_bsdulator_jid(j->name);
+            int actual_jid = get_bsdulator_jid(j->name, j->path);
             if (actual_jid > 0) {
                 if (j->jid != actual_jid) {
                     j->jid = actual_jid;
@@ -1622,7 +1838,12 @@ int lochs_cmd_build(int argc, char **argv) {
     if (optind < argc) {
         context = argv[optind];
     }
-    
+
+    if (tag && !lochs_valid_image_ref(tag)) {
+        fprintf(stderr, "Error: invalid tag '%s'\n", tag);
+        return 1;
+    }
+
     return lochs_build_from_lochfile(lochfile, context, tag);
 }
 
@@ -1780,14 +2001,14 @@ int lochs_cmd_logs(int argc, char **argv) {
     
     if (follow) {
         /* Use tail -f for following */
-        char cmd[1200];
-        snprintf(cmd, sizeof(cmd), "tail -f '%s'", log_path);
-        return system(cmd);
+        const char *targv[] = { "tail", "-f", log_path, NULL };
+        return lochs_run(targv, 0);
     } else {
         /* Show last N lines */
-        char cmd[1200];
-        snprintf(cmd, sizeof(cmd), "tail -n %d '%s'", lines, log_path);
-        return system(cmd);
+        char nbuf[32];
+        snprintf(nbuf, sizeof(nbuf), "%d", lines);
+        const char *targv[] = { "tail", "-n", nbuf, log_path, NULL };
+        return lochs_run(targv, 0);
     }
 }
 

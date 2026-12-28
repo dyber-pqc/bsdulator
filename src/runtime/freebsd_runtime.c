@@ -7,11 +7,13 @@
 #define _GNU_SOURCE
 #endif
 
+#include <sys/random.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
 #include <errno.h>
+#include <limits.h>
 #include <time.h>
 #include <sys/types.h>
 #include <sys/ptrace.h>
@@ -23,6 +25,10 @@
 #include "freebsd_runtime.h"
 #include "bsdulator.h"
 #include "bsdulator/jail.h"
+#include "bsdulator/pidmap.h"
+#include <fcntl.h>
+#include <sched.h>
+#include <sys/wait.h>
 
 /* Global runtime state */
 freebsd_runtime_t g_freebsd_runtime = {0};
@@ -33,7 +39,14 @@ freebsd_runtime_t g_freebsd_runtime = {0};
 static ssize_t read_process_mem(pid_t pid, void *local, const void *remote, size_t len) {
     struct iovec local_iov = { local, len };
     struct iovec remote_iov = { (void *)remote, len };
-    return syscall(SYS_process_vm_readv, pid, &local_iov, 1, &remote_iov, 1, 0);
+    /* All or nothing: a short read would leave the rest of local as
+     * whatever the tracer had there */
+    ssize_t n = syscall(SYS_process_vm_readv, pid, &local_iov, 1, &remote_iov, 1, 0);
+    if (n >= 0 && (size_t)n != len) {
+        errno = EFAULT;
+        return -1;
+    }
+    return n;
 }
 
 /*
@@ -52,22 +65,20 @@ static ssize_t write_process_mem(pid_t pid, const void *local, void *remote, siz
  * string-based buffer overflow exploitation.
  */
 static void generate_canary(uint8_t *canary, size_t len) {
-    FILE *f = fopen("/dev/urandom", "r");
-    if (f) {
-        size_t n = fread(canary, 1, len, f);
-        fclose(f);
-        if (n == len) {
-            /* Replace any null bytes - FreeBSD convention */
-            for (size_t i = 0; i < len; i++) {
-                if (canary[i] == 0) canary[i] = 0x42;
-            }
-            return;
+    /* From the kernel's generator (no /dev needed); never a guessable
+     * fallback */
+    size_t got = 0;
+    while (got < len) {
+        ssize_t r = getrandom(canary + got, len - got, 0);
+        if (r < 0) {
+            if (errno == EINTR) continue;
+            fprintf(stderr, "bsdulator: no random bytes for the stack canary: %s\n", strerror(errno));
+            abort();
         }
+        got += (size_t)r;
     }
-    /* Fallback to time-based */
-    srand((unsigned int)time(NULL) ^ getpid());
+    /* Replace any null bytes - FreeBSD convention */
     for (size_t i = 0; i < len; i++) {
-        canary[i] = (uint8_t)(rand() & 0xFF);
         if (canary[i] == 0) canary[i] = 0x42;
     }
 }
@@ -126,6 +137,91 @@ void freebsd_runtime_set_execpath(const char *path) {
             strncpy(g_freebsd_runtime.execpath, path, sizeof(g_freebsd_runtime.execpath) - 1);
         }
     }
+}
+
+/*
+ * Path of each process's program, as the program sees it. With direct
+ * execution through ld-elf.so.1 the kernel's view (/proc/pid/exe) is the
+ * linker, so it is recorded at exec from the linker's arguments.
+ */
+#define MAX_EXE_PATHS 512
+static struct { pid_t pid; char path[1024]; } exe_paths[MAX_EXE_PATHS];
+
+static int exe_slot(pid_t pid, int create) {
+    int free_i = -1;
+    for (int i = 0; i < MAX_EXE_PATHS; i++) {
+        if (exe_paths[i].pid == pid) return i;
+        if (free_i < 0 && exe_paths[i].pid == 0) free_i = i;
+    }
+    if (!create || free_i < 0) return -1;
+    exe_paths[free_i].pid = pid;
+    exe_paths[free_i].path[0] = '\0';
+    return free_i;
+}
+
+const char *freebsd_exe_path(pid_t pid) {
+    int i = exe_slot(pid, 0);
+    return i >= 0 && exe_paths[i].path[0] ? exe_paths[i].path : NULL;
+}
+
+void freebsd_exe_path_inherit(pid_t parent, pid_t child) {
+    int p = exe_slot(parent, 0);
+    if (p < 0) return;
+    int c = exe_slot(child, 1);
+    if (c >= 0) memcpy(exe_paths[c].path, exe_paths[p].path, sizeof(exe_paths[c].path));
+}
+
+void freebsd_exe_path_forget(pid_t pid) {
+    int i = exe_slot(pid, 0);
+    if (i >= 0) exe_paths[i].pid = 0;
+}
+
+static void set_exe_path(pid_t pid, const char *path) {
+    int i = exe_slot(pid, 1);
+    if (i < 0) return;
+    /* Outside a jail the path is on the host under the FreeBSD root;
+     * the program knows it without that prefix. */
+    const char *root = bsdulator_get_freebsd_root();
+    char absroot[PATH_MAX];  /* realpath needs PATH_MAX */
+    if (root && root[0] && realpath(root, absroot)) {
+        size_t rl = strlen(absroot);
+        if (rl > 1 && strncmp(path, absroot, rl) == 0 && path[rl] == '/') path += rl;
+    }
+    snprintf(exe_paths[i].path, sizeof(exe_paths[i].path), "%s", path);
+}
+
+/*
+ * Hostname as seen in pid's UTS namespace: a short-lived helper joins it.
+ * Returns 0, or -1 if pid shares the tracer's namespace or it fails.
+ */
+static int uts_hostname(pid_t pid, char *out, size_t sz) {
+    char a[64], b[64], la[64] = "", lb[64] = "";
+    snprintf(a, sizeof(a), "/proc/%d/ns/uts", (int)pid);
+    snprintf(b, sizeof(b), "/proc/self/ns/uts");
+    ssize_t na = readlink(a, la, sizeof(la) - 1), nb = readlink(b, lb, sizeof(lb) - 1);
+    if (na <= 0 || nb <= 0) return -1;
+    la[na] = lb[nb] = '\0';
+    if (strcmp(la, lb) == 0) return -1;
+    int fd = open(a, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return -1;
+    int pfd[2];
+    if (pipe(pfd) < 0) { close(fd); return -1; }
+    pid_t h = fork();
+    if (h == 0) {
+        char name[256] = "";
+        if (setns(fd, CLONE_NEWUTS) == 0) gethostname(name, sizeof(name));
+        ssize_t w = write(pfd[1], name, strlen(name) + 1);
+        (void)w;
+        _exit(0);
+    }
+    close(fd);
+    close(pfd[1]);
+    ssize_t n = h > 0 ? read(pfd[0], out, sz - 1) : -1;
+    close(pfd[0]);
+    if (h > 0) waitpid(h, NULL, 0);
+    if (n <= 1) return -1;
+    out[n] = '\0';
+    return 0;
 }
 
 /*
@@ -216,8 +312,10 @@ static long handle_kern_sysctl(int mib1, pid_t pid, uint64_t oldp_addr, uint64_t
         }
         
         case KERN_HOSTNAME: {
+            /* The hostname of the process's UTS namespace (its container) */
             char hostname[256];
-            if (gethostname(hostname, sizeof(hostname)) < 0) {
+            if (uts_hostname(pid, hostname, sizeof(hostname)) < 0 &&
+                gethostname(hostname, sizeof(hostname)) < 0) {
                 strcpy(hostname, "bsdulator");
             }
             size_t len = strlen(hostname) + 1;
@@ -255,36 +353,30 @@ static long handle_kern_sysctl(int mib1, pid_t pid, uint64_t oldp_addr, uint64_t
         }
         
         case KERN_ARND: {
-            /* Return random bytes */
+            /* Random bytes: at most 256 per call, as FreeBSD gives (the
+             * program does not get to size the tracer's buffer) */
             BSD_TRACE("sysctl: kern.arnd (random data), len=%zu", oldlen);
             if (oldp_addr && oldlen > 0) {
-                uint8_t *randbuf = malloc(oldlen);
-                if (!randbuf) return -ENOMEM;
-                
-                FILE *f = fopen("/dev/urandom", "r");
-                if (f) {
-                    size_t n = fread(randbuf, 1, oldlen, f);
-                    fclose(f);
-                    if (n != oldlen) {
-                        free(randbuf);
+                uint8_t randbuf[256];
+                size_t n = oldlen < sizeof(randbuf) ? oldlen : sizeof(randbuf);
+                size_t got = 0;
+                while (got < n) {
+                    ssize_t r = getrandom(randbuf + got, n - got, 0);
+                    if (r < 0) {
+                        if (errno == EINTR) continue;
                         return -EIO;
                     }
-                } else {
-                    /* Fallback */
-                    for (size_t i = 0; i < oldlen; i++) {
-                        randbuf[i] = (uint8_t)(rand() & 0xFF);
-                    }
+                    got += (size_t)r;
                 }
-                
-                if (write_process_mem(pid, randbuf, (void *)oldp_addr, oldlen) < 0) {
-                    free(randbuf);
+                if (write_process_mem(pid, randbuf, (void *)oldp_addr, n) < 0)
                     return -EFAULT;
-                }
-                free(randbuf);
+                if (oldlenp_addr &&
+                    write_process_mem(pid, &n, (void *)oldlenp_addr, sizeof(n)) < 0)
+                    return -EFAULT;
             }
             return 0;
         }
-        
+
         default:
             BSD_WARN("Unhandled kern sysctl: %d", mib1);
             return -ENOENT;
@@ -575,6 +667,21 @@ long freebsd_handle_sysctl(pid_t pid, uint64_t args[6]) {
             return handle_sysctl_sysctl(mib, namelen, pid, oldp_addr, oldlenp_addr, newp_addr, newlen);
             
         case CTL_KERN:
+            if (mib[1] == 14 /* KERN_PROC */ && namelen >= 4 && mib[2] == 12 /* KERN_PROC_PATHNAME */) {
+                pid_t who = mib[3] == -1 ? pid : pid_from_ns((pid_t)mib[3], pid);
+                const char *pth = freebsd_exe_path(who);
+                if (!pth) return -ENOENT;
+                size_t len = strlen(pth) + 1, have = 0;
+                if (oldlenp_addr && read_process_mem(pid, &have, (void *)oldlenp_addr, sizeof(have)) < 0)
+                    return -EFAULT;
+                if (oldp_addr) {
+                    if (have < len) return -ENOMEM;
+                    if (write_process_mem(pid, pth, (void *)oldp_addr, len) < 0) return -EFAULT;
+                }
+                if (oldlenp_addr && write_process_mem(pid, &len, (void *)oldlenp_addr, sizeof(len)) < 0)
+                    return -EFAULT;
+                return 0;
+            }
             return handle_kern_sysctl(mib[1], pid, oldp_addr, oldlenp_addr);
             
         case CTL_HW:
@@ -660,6 +767,58 @@ static const sysctl_name_entry_t sysctl_names[] = {
     { NULL, {0}, 0 }
 };
 
+/*
+ * vfs.conflist: the filesystem types the "kernel" knows, as an array of
+ * FreeBSD's struct xvfsconf. getvfsbyname(3) reads it, and libarchive
+ * (tar) calls that for the type statfs reports, so every type our statfs
+ * emulation can name must be listed.
+ */
+struct fbsd_xvfsconf {
+    uint64_t vfc_vfsops;        /* kernel pointer; 0 from userland */
+    char     vfc_name[16];      /* MFSNAMELEN */
+    int32_t  vfc_typenum;
+    int32_t  vfc_refcount;
+    int32_t  vfc_flags;
+    int32_t  pad;
+    uint64_t vfc_next;
+};
+_Static_assert(sizeof(struct fbsd_xvfsconf) == 48, "xvfsconf is 48 bytes on amd64");
+
+#define FBSD_VFCF_SYNTHETIC 0x00080000
+#define FBSD_VFCF_LOOPBACK  0x00100000
+#define FBSD_VFCF_JAIL      0x00400000
+
+static long vfs_conflist(pid_t pid, uint64_t oldp_addr, uint64_t oldlenp_addr) {
+    static const struct { const char *name; int typenum; int flags; } fs[] = {
+        { "ufs",     53,  0 },
+        { "zfs",     222, FBSD_VFCF_JAIL },
+        { "devfs",   113, FBSD_VFCF_SYNTHETIC | FBSD_VFCF_JAIL },
+        { "tmpfs",   135, FBSD_VFCF_JAIL },
+        { "nullfs",  41,  FBSD_VFCF_LOOPBACK | FBSD_VFCF_JAIL },
+        { "procfs",  2,   FBSD_VFCF_SYNTHETIC | FBSD_VFCF_JAIL },
+        { "fdescfs", 89,  FBSD_VFCF_SYNTHETIC | FBSD_VFCF_JAIL },
+    };
+    enum { N = sizeof(fs) / sizeof(fs[0]) };
+    struct fbsd_xvfsconf list[N];
+    memset(list, 0, sizeof(list));
+    for (int i = 0; i < N; i++) {
+        snprintf(list[i].vfc_name, sizeof(list[i].vfc_name), "%s", fs[i].name);
+        list[i].vfc_typenum = fs[i].typenum;
+        list[i].vfc_refcount = 1;
+        list[i].vfc_flags = fs[i].flags;
+    }
+    size_t len = sizeof(list), have = 0;
+    if (oldlenp_addr && read_process_mem(pid, &have, (void *)oldlenp_addr, sizeof(have)) < 0)
+        return -EFAULT;
+    if (oldp_addr) {
+        if (have < len) return -ENOMEM;
+        if (write_process_mem(pid, list, (void *)oldp_addr, len) < 0) return -EFAULT;
+    }
+    if (oldlenp_addr && write_process_mem(pid, &len, (void *)oldlenp_addr, sizeof(len)) < 0)
+        return -EFAULT;
+    return 0;
+}
+
 long freebsd_handle_sysctlbyname(pid_t pid, uint64_t args[6]) {
     /*
      * FreeBSD sysctlbyname(3) via syscall 570:
@@ -684,7 +843,10 @@ long freebsd_handle_sysctlbyname(pid_t pid, uint64_t args[6]) {
     name[name_len] = '\0';
     
     BSD_TRACE("sysctlbyname: \"%s\"", name);
-    
+
+    if (strcmp(name, "vfs.conflist") == 0)
+        return vfs_conflist(pid, oldp_addr, oldlenp_addr);
+
     /* Look up the name */
     for (const sysctl_name_entry_t *e = sysctl_names; e->name; e++) {
         if (strcmp(name, e->name) == 0) {
@@ -892,53 +1054,74 @@ int freebsd_setup_stack(pid_t pid, uint64_t entry, uint64_t phdr,
     if (phnum == 0) phnum = linux_phnum;
     
     /*
-     * CRITICAL FIX: Place canary and pagesizes in the INFORMATION BLOCK
-     * (above auxv), NOT below RSP where the stack will overwrite them!
-     * 
-     * Stack layout:
+     * Place the canary (64 bytes) and pagesizes (24 bytes) in the
+     * information block, above auxv, where stack growth never reaches.
+     *
+     * Linux lays out the top of a new stack as:
      *   High addresses:
-     *     Information block (strings, AT_RANDOM data, etc.)  <- PUT DATA HERE
-     *     auxv entries
-     *     envp pointers
-     *     argv pointers
-     *     argc                    <- RSP
-     *   Low addresses (stack grows down):
-     *     function frames...      <- Will overwrite anything below RSP!
-     * 
-     * We reuse the AT_RANDOM location from Linux (16 bytes) and extend it
-     * to hold our canary (64 bytes) + pagesizes (24 bytes).
-     * AT_RANDOM is at a high address in the info block, safe from stack growth.
+     *     strings: execfn, envp strings, argv strings  (argv[0] lowest)
+     *     random gap from arch_align_stack (0..8 KiB)
+     *     AT_PLATFORM string, AT_RANDOM 16 bytes
+     *     auxv, envp pointers, argv pointers, argc   <- RSP
+     *   Low addresses (stack grows down)
+     *
+     * FreeBSD programs do not use Linux's AT_RANDOM or AT_PLATFORM data, so
+     * the free space is everything from the end of auxv up to the lowest
+     * string. It is usually large, but the random gap can be almost zero;
+     * writing 88 bytes at AT_RANDOM then overwrote argv[0] and the next
+     * arguments (about one exec in a hundred). When the space is too
+     * small, move the argc/argv/envp/auxv block down to make room.
      */
-    uint64_t canary_addr = 0;
-    uint64_t pagesizes_addr = 0;
-    
-    if (linux_random != 0) {
-        /* 
-         * Reuse Linux AT_RANDOM location for our canary.
-         * AT_RANDOM points to 16 bytes of random data in the info block.
-         * We'll write 64 bytes of canary there, and pagesizes right after.
-         * This is safe because:
-         *   1. It's in the info block (high addresses, above auxv)
-         *   2. Linux AT_RANDOM data isn't needed by FreeBSD binaries
-         *   3. The info block isn't touched by stack operations
-         *
-         * CRITICAL: Align to 8 bytes! FreeBSD reads canary as uint64_t.
-         */
-        canary_addr = (linux_random + 7) & ~7UL;  /* Round UP to 8-byte boundary */
-        pagesizes_addr = canary_addr + 64;  /* After canary */
-        BSD_TRACE("Using Linux AT_RANDOM location 0x%llx -> aligned 0x%llx for canary",
-                  (unsigned long long)linux_random, (unsigned long long)canary_addr);
-    } else {
-        /*
-         * Fallback: Find space ABOVE auxv end.
-         * Calculate auxv end and place data after it.
-         */
-        uint64_t auxv_end = auxv_start + (auxv_count * 16);
-        canary_addr = (auxv_end + 0x100) & ~0xFUL;  /* 256 bytes above auxv, aligned */
-        pagesizes_addr = canary_addr + 64;
-        BSD_TRACE("Fallback: placing canary at 0x%llx (above auxv)",
-                  (unsigned long long)canary_addr);
+    const uint64_t info_need = 64 + 24;
+    uint64_t auxv_end = auxv_start + (uint64_t)auxv_count * 16;
+    uint64_t lowest_str = linux_execfn;
+    {
+        uint64_t first;
+        if (argc > 0 &&
+            read_process_mem(pid, &first, (void *)(argc_ptr + 8), sizeof(first)) > 0 &&
+            first != 0 && (lowest_str == 0 || first < lowest_str))
+            lowest_str = first;
+        if (envp_count > 0 &&
+            read_process_mem(pid, &first, (void *)envp_start, sizeof(first)) > 0 &&
+            first != 0 && (lowest_str == 0 || first < lowest_str))
+            lowest_str = first;
     }
+    if (lowest_str == 0 || lowest_str < auxv_end) {
+        /* Should not happen; assume the AT_RANDOM area as before */
+        lowest_str = linux_random ? linux_random + 16 : auxv_end + 0x100;
+    }
+
+    if (lowest_str < auxv_end + info_need + 8) {
+        const uint64_t shift = 128;  /* multiple of 16: keeps alignment */
+        size_t block = (size_t)(auxv_end - stack_ptr);
+        uint8_t *buf = malloc(block);
+        if (buf && read_process_mem(pid, buf, (void *)stack_ptr, block) == (ssize_t)block &&
+            write_process_mem(pid, buf, (void *)(stack_ptr - shift), block) == (ssize_t)block) {
+            if (uregs.rdi == argc_ptr) uregs.rdi -= shift;
+            uregs.rsp -= shift;
+            if (ptrace(PTRACE_SETREGS, pid, NULL, &uregs) < 0) {
+                BSD_ERROR("Failed to move the stack block: %s", strerror(errno));
+                free(buf);
+                return -1;
+            }
+            stack_ptr -= shift;
+            argc_ptr -= shift;
+            envp_start -= shift;
+            auxv_start -= shift;
+            auxv_end -= shift;
+            BSD_TRACE("Moved argc/argv/envp/auxv down %llu bytes to make room",
+                      (unsigned long long)shift);
+        } else {
+            BSD_WARN("Could not move the stack block; canary may overlap strings");
+        }
+        free(buf);
+    }
+
+    uint64_t canary_addr = (lowest_str - info_need) & ~7ULL;
+    uint64_t pagesizes_addr = canary_addr + 64;
+    BSD_TRACE("Canary at 0x%llx, pagesizes at 0x%llx (auxv ends 0x%llx, strings start 0x%llx)",
+              (unsigned long long)canary_addr, (unsigned long long)pagesizes_addr,
+              (unsigned long long)auxv_end, (unsigned long long)lowest_str);
     
     /* Write canary to process memory */
     if (write_process_mem(pid, g_freebsd_runtime.canary, (void *)canary_addr, 64) < 0) {
@@ -986,6 +1169,31 @@ int freebsd_setup_stack(pid_t pid, uint64_t entry, uint64_t phdr,
      * We use linux_execfn which points to the executed binary path.
      */
     uint64_t execpath_addr = linux_execfn;  /* Use Linux's AT_EXECFN location */
+
+    /* The program is the linker's argument: ld-elf.so.1 -b <exe> -- ...
+     * (execs inside the engine) or ld-elf.so.1 <exe> ... (the first one).
+     * Report it as AT_EXECPATH and remember it for kern.proc.pathname. */
+    if (argc >= 2) {
+        uint64_t av[3] = {0, 0, 0};
+        char a1[8] = "";
+        (void)read_process_mem(pid, av, (void *)(argc_ptr + 8), sizeof(av));
+        if (av[1]) (void)read_process_mem(pid, a1, (void *)av[1], 3);
+        uint64_t exe = (strcmp(a1, "-b") == 0 && argc >= 3) ? av[2] : av[1];
+        /* Read the string in small pieces: it may end near the top of
+         * the stack mapping */
+        char pbuf[1024];
+        size_t got = 0;
+        int done = 0;
+        while (exe && !done && got + 64 < sizeof(pbuf)) {
+            if (read_process_mem(pid, pbuf + got, (void *)(exe + got), 64) < 0) break;
+            if (memchr(pbuf + got, '\0', 64)) done = 1;
+            got += 64;
+        }
+        if (done && pbuf[0]) {
+            set_exe_path(pid, pbuf);
+            execpath_addr = exe;
+        }
+    }
     
     /* 
      * Build FreeBSD auxv with CORRECT FreeBSD type numbers!
@@ -1088,7 +1296,7 @@ int freebsd_setup_stack(pid_t pid, uint64_t entry, uint64_t phdr,
     
     /* AT_ARGC = 28, AT_ARGV = 29 - CRITICAL for libthr initialization */
     ADD_AUXV(FBSD_AT_ARGC, argc);
-    ADD_AUXV(FBSD_AT_ARGV, stack_ptr + 8);  /* argv starts right after argc */
+    ADD_AUXV(FBSD_AT_ARGV, argc_ptr + 8);  /* argv starts right after argc */
     
     /* AT_ENVC = 30, AT_ENVV = 31 - Environment access */
     ADD_AUXV(FBSD_AT_ENVC, envp_count);

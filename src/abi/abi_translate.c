@@ -12,6 +12,8 @@
 #include <signal.h>
 #include <errno.h>
 #include "bsdulator.h"
+#include "bsdulator/syscall.h"
+#include "bsdulator/signal_emul.h"
 
 /*
  * Track pending mmap alignment requirement
@@ -192,92 +194,17 @@ int abi_translate_mmap_prot(int freebsd_prot) {
 }
 
 /*
- * Signal number translation
- * FreeBSD and Linux signal numbers differ slightly
+ * Signal number translation (see src/signal/signal_emul.c for the table,
+ * which also covers real-time signals). Unknown signals pass through.
  */
-static const int freebsd_to_linux_sig[] = {
-    [0] = 0,
-    [FBSD_SIGHUP] = SIGHUP,
-    [FBSD_SIGINT] = SIGINT,
-    [FBSD_SIGQUIT] = SIGQUIT,
-    [FBSD_SIGILL] = SIGILL,
-    [FBSD_SIGTRAP] = SIGTRAP,
-    [FBSD_SIGABRT] = SIGABRT,
-    [FBSD_SIGEMT] = 0,          /* No Linux equivalent */
-    [FBSD_SIGFPE] = SIGFPE,
-    [FBSD_SIGKILL] = SIGKILL,
-    [FBSD_SIGBUS] = SIGBUS,
-    [FBSD_SIGSEGV] = SIGSEGV,
-    [FBSD_SIGSYS] = SIGSYS,
-    [FBSD_SIGPIPE] = SIGPIPE,
-    [FBSD_SIGALRM] = SIGALRM,
-    [FBSD_SIGTERM] = SIGTERM,
-    [FBSD_SIGURG] = SIGURG,
-    [FBSD_SIGSTOP] = SIGSTOP,
-    [FBSD_SIGTSTP] = SIGTSTP,
-    [FBSD_SIGCONT] = SIGCONT,
-    [FBSD_SIGCHLD] = SIGCHLD,
-    [FBSD_SIGTTIN] = SIGTTIN,
-    [FBSD_SIGTTOU] = SIGTTOU,
-    [FBSD_SIGIO] = SIGIO,
-    [FBSD_SIGXCPU] = SIGXCPU,
-    [FBSD_SIGXFSZ] = SIGXFSZ,
-    [FBSD_SIGVTALRM] = SIGVTALRM,
-    [FBSD_SIGPROF] = SIGPROF,
-    [FBSD_SIGWINCH] = SIGWINCH,
-    [FBSD_SIGINFO] = SIGPWR,    /* Map to SIGPWR (Linux 30) */
-    [FBSD_SIGUSR1] = SIGUSR1,
-    [FBSD_SIGUSR2] = SIGUSR2,
-    [FBSD_SIGTHR] = 35,  /* SIGRTMIN+1 (Linux SIGRTMIN=34) for threading */
-};
-
-static const int linux_to_freebsd_sig[] = {
-    [0] = 0,
-    [SIGHUP] = FBSD_SIGHUP,
-    [SIGINT] = FBSD_SIGINT,
-    [SIGQUIT] = FBSD_SIGQUIT,
-    [SIGILL] = FBSD_SIGILL,
-    [SIGTRAP] = FBSD_SIGTRAP,
-    [SIGABRT] = FBSD_SIGABRT,
-    [SIGBUS] = FBSD_SIGBUS,
-    [SIGFPE] = FBSD_SIGFPE,
-    [SIGKILL] = FBSD_SIGKILL,
-    [SIGUSR1] = FBSD_SIGUSR1,
-    [SIGSEGV] = FBSD_SIGSEGV,
-    [SIGUSR2] = FBSD_SIGUSR2,
-    [SIGPIPE] = FBSD_SIGPIPE,
-    [SIGALRM] = FBSD_SIGALRM,
-    [SIGTERM] = FBSD_SIGTERM,
-    [SIGCHLD] = FBSD_SIGCHLD,
-    [SIGCONT] = FBSD_SIGCONT,
-    [SIGSTOP] = FBSD_SIGSTOP,
-    [SIGTSTP] = FBSD_SIGTSTP,
-    [SIGTTIN] = FBSD_SIGTTIN,
-    [SIGTTOU] = FBSD_SIGTTOU,
-    [SIGURG] = FBSD_SIGURG,
-    [SIGXCPU] = FBSD_SIGXCPU,
-    [SIGXFSZ] = FBSD_SIGXFSZ,
-    [SIGVTALRM] = FBSD_SIGVTALRM,
-    [SIGPROF] = FBSD_SIGPROF,
-    [SIGWINCH] = FBSD_SIGWINCH,
-    [SIGIO] = FBSD_SIGIO,
-    [SIGSYS] = FBSD_SIGSYS,
-};
-
 int abi_translate_signal(int freebsd_sig) {
-    if (freebsd_sig < 0 || freebsd_sig >= (int)(sizeof(freebsd_to_linux_sig)/sizeof(freebsd_to_linux_sig[0]))) {
-        return freebsd_sig;  /* Pass through unknown signals */
-    }
-    int linux_sig = freebsd_to_linux_sig[freebsd_sig];
-    return linux_sig ? linux_sig : freebsd_sig;
+    int l = sig_fbsd_to_linux(freebsd_sig);
+    return l ? l : freebsd_sig;
 }
 
 int abi_translate_signal_to_freebsd(int linux_sig) {
-    if (linux_sig < 0 || linux_sig >= (int)(sizeof(linux_to_freebsd_sig)/sizeof(linux_to_freebsd_sig[0]))) {
-        return linux_sig;
-    }
-    int freebsd_sig = linux_to_freebsd_sig[linux_sig];
-    return freebsd_sig ? freebsd_sig : linux_sig;
+    int f = sig_linux_to_fbsd(linux_sig);
+    return f ? f : linux_sig;
 }
 
 /*
@@ -317,46 +244,45 @@ int abi_translate_fcntl_cmd(int freebsd_cmd) {
 }
 
 /*
- * errno translation
- * FreeBSD and Linux share most errno values 1-34, but network errnos differ significantly!
- * 
- * CRITICAL: Linux errno 97 = EAFNOSUPPORT, but FreeBSD errno 97 = EINTEGRITY!
- * This was causing "Integrity check failed" errors when connect() failed.
+ * errno translation (Linux <-> FreeBSD)
  *
- * Key differences (Linux -> FreeBSD):
- *   Linux 97 (EAFNOSUPPORT)   -> FreeBSD 47 (EAFNOSUPPORT)
- *   Linux 98-111 network errnos -> FreeBSD 48-61
+ * Values 1-34 are the same on both systems except 11: Linux EAGAIN is 11
+ * and EDEADLK 35, FreeBSD the other way round. From 35 up nearly all
+ * differ. Values are from Linux asm-generic/errno*.h and FreeBSD
+ * sys/sys/errno.h. Unknown values pass through.
  */
 int abi_translate_errno(int linux_errno) {
-    /* Errnos 1-34 are the same on both systems */
-    if (linux_errno >= 1 && linux_errno <= 34) {
-        return linux_errno;
-    }
-    
-    /* EAGAIN/EWOULDBLOCK = 35 on both */
-    if (linux_errno == 35) {
-        return 35;
-    }
-    
-    /* Handle the network and other errnos that differ */
     switch (linux_errno) {
-        /* ENOSYS - different location */
-        case 38:  return 78;  /* Linux ENOSYS -> FreeBSD ENOSYS */
-        
-        /* Network protocol errors (Linux 91-96 -> FreeBSD 41-46) */
-        case 91:  return 41;  /* EPROTOTYPE */
-        case 92:  return 42;  /* ENOPROTOOPT */
-        case 93:  return 43;  /* EPROTONOSUPPORT */
-        case 94:  return 44;  /* ESOCKTNOSUPPORT */
-        case 95:  return 45;  /* EOPNOTSUPP */
-        case 96:  return 46;  /* EPFNOSUPPORT */
-        
-        /* Network address errors (Linux 97-99 -> FreeBSD 47-49) */
-        case 97:  return 47;  /* EAFNOSUPPORT - THIS WAS CAUSING "Integrity check failed"! */
-        case 98:  return 48;  /* EADDRINUSE */
-        case 99:  return 49;  /* EADDRNOTAVAIL */
-        
-        /* Network state errors (Linux 100-111 -> FreeBSD 50-61) */
+        case 11: return 35;   /* EAGAIN / EWOULDBLOCK */
+        case 35: return 11;   /* EDEADLK */
+        case 36: return 63;   /* ENAMETOOLONG */
+        case 37: return 77;   /* ENOLCK */
+        case 38: return 78;   /* ENOSYS */
+        case 39: return 66;   /* ENOTEMPTY */
+        case 40: return 62;   /* ELOOP */
+        case 42: return 83;   /* ENOMSG */
+        case 43: return 82;   /* EIDRM */
+        case 61: return 87;   /* ENODATA -> ENOATTR */
+        case 66: return 71;   /* EREMOTE */
+        case 67: return 91;   /* ENOLINK */
+        case 71: return 92;   /* EPROTO */
+        case 72: return 90;   /* EMULTIHOP */
+        case 74: return 89;   /* EBADMSG */
+        case 75: return 84;   /* EOVERFLOW */
+        case 84: return 86;   /* EILSEQ */
+        case 87: return 68;   /* EUSERS */
+        case 88: return 38;   /* ENOTSOCK */
+        case 89: return 39;   /* EDESTADDRREQ */
+        case 90: return 40;   /* EMSGSIZE */
+        case 91: return 41;   /* EPROTOTYPE */
+        case 92: return 42;   /* ENOPROTOOPT */
+        case 93: return 43;   /* EPROTONOSUPPORT */
+        case 94: return 44;   /* ESOCKTNOSUPPORT */
+        case 95: return 45;   /* EOPNOTSUPP / ENOTSUP */
+        case 96: return 46;   /* EPFNOSUPPORT */
+        case 97: return 47;   /* EAFNOSUPPORT */
+        case 98: return 48;   /* EADDRINUSE */
+        case 99: return 49;   /* EADDRNOTAVAIL */
         case 100: return 50;  /* ENETDOWN */
         case 101: return 51;  /* ENETUNREACH */
         case 102: return 52;  /* ENETRESET */
@@ -369,71 +295,72 @@ int abi_translate_errno(int linux_errno) {
         case 109: return 59;  /* ETOOMANYREFS */
         case 110: return 60;  /* ETIMEDOUT */
         case 111: return 61;  /* ECONNREFUSED */
-        
-        /* Host errors */
         case 112: return 64;  /* EHOSTDOWN */
         case 113: return 65;  /* EHOSTUNREACH */
-        
-        /* In-progress errors (different location on FreeBSD) */
         case 114: return 37;  /* EALREADY */
         case 115: return 36;  /* EINPROGRESS */
-        
-        default:
-            return linux_errno;
+        case 116: return 70;  /* ESTALE */
+        case 122: return 69;  /* EDQUOT */
+        case 125: return 85;  /* ECANCELED */
+        case 130: return 96;  /* EOWNERDEAD */
+        case 131: return 95;  /* ENOTRECOVERABLE */
+        default: return linux_errno;
     }
 }
 
 int abi_translate_errno_to_linux(int freebsd_errno) {
-    /* Errnos 1-34 are the same */
-    if (freebsd_errno >= 1 && freebsd_errno <= 34) {
-        return freebsd_errno;
-    }
-    
-    if (freebsd_errno == 35) {
-        return 35;
-    }
-    
     switch (freebsd_errno) {
-        /* In-progress errors */
-        case 36:  return 115; /* EINPROGRESS */
-        case 37:  return 114; /* EALREADY */
-        
-        /* Network protocol errors (FreeBSD 41-46 -> Linux 91-96) */
-        case 41:  return 91;  /* EPROTOTYPE */
-        case 42:  return 92;  /* ENOPROTOOPT */
-        case 43:  return 93;  /* EPROTONOSUPPORT */
-        case 44:  return 94;  /* ESOCKTNOSUPPORT */
-        case 45:  return 95;  /* EOPNOTSUPP */
-        case 46:  return 96;  /* EPFNOSUPPORT */
-        
-        /* Network address errors (FreeBSD 47-49 -> Linux 97-99) */
-        case 47:  return 97;  /* EAFNOSUPPORT */
-        case 48:  return 98;  /* EADDRINUSE */
-        case 49:  return 99;  /* EADDRNOTAVAIL */
-        
-        /* Network state errors (FreeBSD 50-61 -> Linux 100-111) */
-        case 50:  return 100; /* ENETDOWN */
-        case 51:  return 101; /* ENETUNREACH */
-        case 52:  return 102; /* ENETRESET */
-        case 53:  return 103; /* ECONNABORTED */
-        case 54:  return 104; /* ECONNRESET */
-        case 55:  return 105; /* ENOBUFS */
-        case 56:  return 106; /* EISCONN */
-        case 57:  return 107; /* ENOTCONN */
-        case 58:  return 108; /* ESHUTDOWN */
-        case 59:  return 109; /* ETOOMANYREFS */
-        case 60:  return 110; /* ETIMEDOUT */
-        case 61:  return 111; /* ECONNREFUSED */
-        
-        /* Host errors */
-        case 64:  return 112; /* EHOSTDOWN */
-        case 65:  return 113; /* EHOSTUNREACH */
-        
-        /* ENOSYS */
-        case 78:  return 38;  /* FreeBSD ENOSYS -> Linux ENOSYS */
-        
-        default:
-            return freebsd_errno;
+        case 11: return 35;   /* EDEADLK */
+        case 35: return 11;   /* EAGAIN / EWOULDBLOCK */
+        case 36: return 115;  /* EINPROGRESS */
+        case 37: return 114;  /* EALREADY */
+        case 38: return 88;   /* ENOTSOCK */
+        case 39: return 89;   /* EDESTADDRREQ */
+        case 40: return 90;   /* EMSGSIZE */
+        case 41: return 91;   /* EPROTOTYPE */
+        case 42: return 92;   /* ENOPROTOOPT */
+        case 43: return 93;   /* EPROTONOSUPPORT */
+        case 44: return 94;   /* ESOCKTNOSUPPORT */
+        case 45: return 95;   /* EOPNOTSUPP / ENOTSUP */
+        case 46: return 96;   /* EPFNOSUPPORT */
+        case 47: return 97;   /* EAFNOSUPPORT */
+        case 48: return 98;   /* EADDRINUSE */
+        case 49: return 99;   /* EADDRNOTAVAIL */
+        case 50: return 100;  /* ENETDOWN */
+        case 51: return 101;  /* ENETUNREACH */
+        case 52: return 102;  /* ENETRESET */
+        case 53: return 103;  /* ECONNABORTED */
+        case 54: return 104;  /* ECONNRESET */
+        case 55: return 105;  /* ENOBUFS */
+        case 56: return 106;  /* EISCONN */
+        case 57: return 107;  /* ENOTCONN */
+        case 58: return 108;  /* ESHUTDOWN */
+        case 59: return 109;  /* ETOOMANYREFS */
+        case 60: return 110;  /* ETIMEDOUT */
+        case 61: return 111;  /* ECONNREFUSED */
+        case 62: return 40;   /* ELOOP */
+        case 63: return 36;   /* ENAMETOOLONG */
+        case 64: return 112;  /* EHOSTDOWN */
+        case 65: return 113;  /* EHOSTUNREACH */
+        case 66: return 39;   /* ENOTEMPTY */
+        case 68: return 87;   /* EUSERS */
+        case 69: return 122;  /* EDQUOT */
+        case 70: return 116;  /* ESTALE */
+        case 71: return 66;   /* EREMOTE */
+        case 77: return 37;   /* ENOLCK */
+        case 78: return 38;   /* ENOSYS */
+        case 82: return 43;   /* EIDRM */
+        case 83: return 42;   /* ENOMSG */
+        case 84: return 75;   /* EOVERFLOW */
+        case 85: return 125;  /* ECANCELED */
+        case 86: return 84;   /* EILSEQ */
+        case 89: return 74;   /* EBADMSG */
+        case 90: return 72;   /* EMULTIHOP */
+        case 91: return 67;   /* ENOLINK */
+        case 92: return 71;   /* EPROTO */
+        case 95: return 131;  /* ENOTRECOVERABLE */
+        case 96: return 130;  /* EOWNERDEAD */
+        default: return freebsd_errno;
     }
 }
 
@@ -581,8 +508,40 @@ int abi_translate_at_flags(int freebsd_flags) {
     
     if (freebsd_flags & 0x4000) /* FreeBSD AT_EMPTY_PATH */
         linux_flags |= 0x1000;  /* Linux AT_EMPTY_PATH */
-    
+
     return linux_flags;
+}
+
+/*
+ * The flag argument's position differs between *at syscalls:
+ *   fstatat(fd, path, sb, flag)          faccessat(fd, path, mode, flag)
+ *   fchmodat(fd, path, mode, flag)       utimensat(fd, path, times, flag)
+ *   fchownat(fd, path, uid, gid, flag)   linkat(fd1, p1, fd2, p2, flag)
+ *   unlinkat(fd, path, flag)
+ */
+/* tv_nsec markers in utimensat/futimens times: FreeBSD UTIME_NOW -1,
+ * UTIME_OMIT -2; Linux ((1 << 30) - 1) and ((1 << 30) - 2) */
+long abi_utime_nsec_to_linux(long nsec) {
+    if (nsec == -1) return (1L << 30) - 1;
+    if (nsec == -2) return (1L << 30) - 2;
+    return nsec;
+}
+
+int abi_at_flags_arg(int freebsd_nr) {
+    switch (freebsd_nr) {
+        case FBSD_SYS_unlinkat:
+            return 2;
+        case FBSD_SYS_fstatat:
+        case FBSD_SYS_faccessat:
+        case FBSD_SYS_fchmodat:
+        case FBSD_SYS_utimensat:
+            return 3;
+        case FBSD_SYS_fchownat:
+        case FBSD_SYS_linkat:
+            return 4;
+        default:
+            return -1;
+    }
 }
 
 /*
@@ -644,7 +603,9 @@ int abi_translate_dirents_to_freebsd(const void *linux_buf, size_t linux_len,
     size_t linux_offset = 0;
     size_t fbsd_offset = 0;
     
-    while (linux_offset < linux_len) {
+    /* The buffer is the program's memory, so another of its threads can
+     * rewrite it under us: trust no length in it */
+    while (linux_offset + 19 < linux_len) {
         /* Linux dirent64 layout:
          * offset 0:  uint64_t d_ino
          * offset 8:  int64_t  d_off  
@@ -666,12 +627,12 @@ int abi_translate_dirents_to_freebsd(const void *linux_buf, size_t linux_len,
         const char *d_name = (const char *)(linux_ent + 19);
         
         /* Sanity check */
-        if (d_reclen == 0 || d_reclen > linux_len - linux_offset) {
+        if (d_reclen < 20 || d_reclen > linux_len - linux_offset) {
             break;
         }
         
-        /* Calculate name length */
-        size_t namelen = strlen(d_name);
+        /* Calculate name length (within the record) */
+        size_t namelen = strnlen(d_name, (size_t)d_reclen - 19);
         if (namelen > 255) namelen = 255;
         
         /* FreeBSD dirent size: fixed header (24 bytes) + name + null + padding to 8 bytes */

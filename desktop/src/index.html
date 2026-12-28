@@ -1,0 +1,40 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Lochs</title>
+<style>
+html,body{margin:0;height:100%;background:#0d1014;color:#e8eaed;font:14px/1.5 Inter,"Segoe UI Variable","Segoe UI",system-ui,sans-serif}
+.c{height:100%;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:18px;padding:24px;box-sizing:border-box;text-align:center}
+.word{font-family:"Segoe Script","Brush Script MT",cursive;font-weight:700;font-size:44px;line-height:1;color:#fdf3df}
+.st{color:#9aa3ad;min-height:21px}
+.spin{width:28px;height:28px;border-radius:50%;border:3px solid #232b35;border-top-color:#ff5a5f;animation:r 0.9s linear infinite}
+@keyframes r{to{transform:rotate(360deg)}}
+@media (prefers-reduced-motion:reduce){.spin{animation:none;border-top-color:#232b35;border-right-color:#ff5a5f}}
+.err{display:none;max-width:560px;background:#1e1517;border:1px solid #4a2629;border-radius:14px;padding:16px 18px;color:#ffc2c3;white-space:pre-wrap;text-align:left}
+.err b{display:block;color:#fff;margin-bottom:6px}
+.hint{color:#9aa3ad;font-size:12px;max-width:560px}
+</style>
+</head>
+<body>
+<div class="c">
+<svg width="96" height="62" viewBox="0 0 40 26" aria-hidden="true"><path d="M1 16 L10 4 L15 10 L20 6 L28 1 L39 16 Z" fill="#2c3440"/><path d="M10 4 L13 9 L10 11 Z M28 1 L31 7 L27 9 Z" fill="#3c4655"/><path d="M4 18 C12 15.5 15 21 22 18.5 C26 17 29 19.5 35 18" fill="none" stroke="#ff5a5f" stroke-width="3" stroke-linecap="round"/><path d="M9 23 C14 21.5 19 24 27 22" fill="none" stroke="#ff5a5f" stroke-width="2.2" stroke-linecap="round" opacity=".65"/></svg>
+<div class="word">Lochs</div>
+<div class="spin" id="spin" role="progressbar" aria-label="Starting"></div>
+<div class="st" id="st" role="status">Starting…</div>
+<div class="err" id="err" role="alert"></div>
+<div class="hint" id="hint" style="display:none">Use “Restart engine” in the Lochs tray menu to try again.</div>
+</div>
+<script>
+function setStatus(t) { document.getElementById('st').textContent = t; }
+function showError(t) {
+  document.getElementById('spin').style.display = 'none';
+  document.getElementById('st').textContent = 'The engine is not running';
+  var e = document.getElementById('err');
+  e.textContent = t;
+  e.style.display = 'block';
+  document.getElementById('hint').style.display = 'block';
+}
+</script>
+</body>
+</html>

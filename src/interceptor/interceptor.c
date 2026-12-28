@@ -9,6 +9,7 @@
 
 #include <stdio.h>
 #include <stdlib.h>
+#include <limits.h>
 #include <string.h>
 #include <unistd.h>
 #include <errno.h>
@@ -22,12 +23,21 @@
 #include <sys/uio.h>
 #include <sys/syscall.h>
 #include <sys/mman.h>
+#include <sys/stat.h>
 #include <linux/ptrace.h>
 #include <asm/prctl.h>
 #include <sys/prctl.h>
+#include <grp.h>
+#include <linux/capability.h>
 #include "bsdulator.h"
 #include "runtime/freebsd_runtime.h"
 #include "bsdulator/jail.h"
+#include "bsdulator/signal_emul.h"
+#include "bsdulator/kqueue_emul.h"
+#include "bsdulator/msg_emul.h"
+#include "bsdulator/chain.h"
+#include "bsdulator/thread_emul.h"
+#include "bsdulator/seccomp.h"
 
 #ifndef __NR_process_vm_readv
 #define __NR_process_vm_readv 310
@@ -36,9 +46,14 @@
 #define __NR_process_vm_writev 311
 #endif
 
+#ifndef PTRACE_O_EXITKILL
+#define PTRACE_O_EXITKILL 0x100000
+#endif
+/* EXITKILL: if the tracer dies, the kernel kills every tracee, so no
+ * FreeBSD program ever runs on without syscall translation */
 #define PTRACE_OPTIONS (PTRACE_O_TRACESYSGOOD | PTRACE_O_TRACEFORK | \
                         PTRACE_O_TRACEVFORK | PTRACE_O_TRACECLONE | \
-                        PTRACE_O_TRACEEXEC)
+                        PTRACE_O_TRACEEXEC | PTRACE_O_EXITKILL)
 
 int interceptor_init(void) {
     BSD_TRACE("Initializing interceptor subsystem");
@@ -793,11 +808,417 @@ static int fixup_freebsd_entry(pid_t pid) {
     return 0;
 }
 
+/* ---------------------------------------------------------------------
+ * The tracer inside the container
+ *
+ * For a lochs container (holder pid given with -N, root pivoted, own user
+ * namespace) the tracer does not stay host root. bsdulator_run() calls:
+ *   interceptor_container_prepare()  host root, before forking the tracer:
+ *       opens the container's namespaces, joins its PID namespace for the
+ *       children (so the tracer is born inside it);
+ *   interceptor_container_front()    in the front: drops to the host uid of
+ *       container root (it only waits and forwards signals);
+ *   interceptor_container_enter()    in the tracer: joins the container's
+ *       network, user, mount, UTS and IPC namespaces and becomes container
+ *       root with no capabilities, no_new_privs, not dumpable (container
+ *       processes cannot read or write its memory) and the container
+ *       seccomp filter less ptrace and process_vm_readv/writev.
+ * The tracer then sees the container's processes, /proc and files exactly
+ * as they do, and a fault in it gives no more than container root.
+ * ------------------------------------------------------------------- */
+
+static struct {
+    int active;
+    int net_fd, user_fd, ns_fd[4];
+    int cap_last;
+    uid_t host_uid;
+    const char *binary;
+    char *const *argv;
+} ct = { 0, -1, -1, { -1, -1, -1, -1 }, 40, 0, NULL, NULL };
+
+/* Docker's default capabilities: the bounding set of container processes */
+static const int keep[] = {
+    0 /* CHOWN */, 1 /* DAC_OVERRIDE */, 3 /* FOWNER */, 4 /* FSETID */,
+    5 /* KILL */, 6 /* SETGID */, 7 /* SETUID */, 8 /* SETPCAP */,
+    10 /* NET_BIND_SERVICE */, 13 /* NET_RAW */, 18 /* SYS_CHROOT */,
+    27 /* MKNOD */, 29 /* AUDIT_WRITE */, 31 /* SETFCAP */,
+};
+
+static int drop_bounding(int last) {
+    for (int c = 0; c <= last; c++) {
+        int kept = 0;
+        for (size_t k = 0; k < sizeof(keep) / sizeof(keep[0]); k++)
+            if (keep[k] == c) kept = 1;
+        if (!kept && prctl(PR_CAPBSET_DROP, c, 0, 0, 0) < 0 && errno != EINVAL) {
+            fprintf(stderr, "Failed to drop capability %d: %s\n", c, strerror(errno));
+            return -1;
+        }
+    }
+    return 0;
+}
+
+/* The host paths lochs passes are container paths in a pivoted root */
+static char *const *strip_argv(char *const argv[]) {
+    size_t n = 0;
+    while (argv[n]) n++;
+    char **na = calloc(n + 1, sizeof(char *));
+    if (!na) return NULL;
+    for (size_t i = 0; i < n; i++) {
+        const char *v = jail_visible_path(argv[i]);
+        if (v == argv[i] && strncmp(argv[i], "path=", 5) == 0) {
+            const char *pv = jail_visible_path(argv[i] + 5);
+            if (pv != argv[i] + 5) {
+                char *t = malloc(strlen(pv) + 6);
+                if (t) {
+                    sprintf(t, "path=%s", pv);
+                    v = t;
+                }
+            }
+        }
+        na[i] = (char *)v;
+    }
+    return na;
+}
+
+/*
+ * Into the cgroup of the container's holder (lochs puts it in one with the
+ * container's resource limits): the front, the tracer and every program
+ * it runs are then counted against them. 0 if the holder has none.
+ */
+static int join_holder_cgroup(int ns_pid) {
+    char p[64], line[512];
+    snprintf(p, sizeof(p), "/proc/%d/cgroup", ns_pid);
+    FILE *f = fopen(p, "r");
+    if (!f) return -1;
+    char cg[512] = "";
+    while (fgets(line, sizeof(line), f)) {
+        if (strncmp(line, "0::", 3) == 0) {
+            size_t n = strcspn(line + 3, "\n");
+            if (n < sizeof(cg)) {
+                memcpy(cg, line + 3, n);
+                cg[n] = '\0';
+            }
+            break;
+        }
+    }
+    fclose(f);
+    /* Only lochs' own cgroups; nothing else is joined */
+    if (strncmp(cg, "/lochs/", 7) != 0) return 0;
+    for (const char *c = cg + 7; *c; c++) {
+        if (!((*c >= 'a' && *c <= 'z') || (*c >= 'A' && *c <= 'Z') ||
+              (*c >= '0' && *c <= '9') || *c == '-' || *c == '_' || *c == '.'))
+            return -1;
+    }
+    if (strstr(cg, "..")) return -1;
+    char procs[600], pid[16];
+    snprintf(procs, sizeof(procs), "/sys/fs/cgroup%s/cgroup.procs", cg);
+    int n = snprintf(pid, sizeof(pid), "%d", (int)getpid());
+    int fd = open(procs, O_WRONLY | O_CLOEXEC);
+    if (fd < 0) return -1;
+    int ok = write(fd, pid, (size_t)n) == n;
+    close(fd);
+    return ok ? 0 : -1;
+}
+
+int interceptor_container_prepare(const char *binary, char *const argv[]) {
+    int ns_pid = bsdulator_get_ns_pid();
+    if (ns_pid <= 0) return 0;
+    char p[128];
+
+    /* Resource limits apply to everything that enters the container */
+    if (join_holder_cgroup(ns_pid) < 0) {
+        BSD_ERROR("cannot join the cgroup of %d: %s", ns_pid, strerror(errno));
+        return -1;
+    }
+
+    /* Only a pivoted root with its own user namespace; else the tracer
+     * stays outside (interceptor_spawn) */
+    const char *froot = bsdulator_get_freebsd_root();
+    struct stat hs, rs, me;
+    snprintf(p, sizeof(p), "/proc/%d/root/", ns_pid);
+    if (!froot || !froot[0] || stat(p, &hs) != 0 || stat(froot, &rs) != 0 ||
+        stat("/", &me) != 0 || hs.st_dev != rs.st_dev || hs.st_ino != rs.st_ino ||
+        (me.st_dev == rs.st_dev && me.st_ino == rs.st_ino))
+        return 0;
+    char mine[64] = "", theirs[64] = "";
+    snprintf(p, sizeof(p), "/proc/%d/ns/user", ns_pid);
+    ssize_t a1 = readlink("/proc/self/ns/user", mine, sizeof(mine) - 1);
+    ssize_t a2 = readlink(p, theirs, sizeof(theirs) - 1);
+    if (a1 <= 0 || a2 <= 0) return 0;
+    mine[a1] = theirs[a2] = '\0';
+    if (strcmp(mine, theirs) == 0) return 0;
+
+    /* Container root's host uid, for the front */
+    snprintf(p, sizeof(p), "/proc/%d/uid_map", ns_pid);
+    FILE *mf = fopen(p, "r");
+    unsigned long inside = 1, outside = 0;
+    if (mf) {
+        if (fscanf(mf, "%lu %lu", &inside, &outside) != 2) inside = 1;
+        fclose(mf);
+    }
+    if (inside != 0 || outside == 0) return 0;
+    ct.host_uid = (uid_t)outside;
+
+    FILE *cf = fopen("/proc/sys/kernel/cap_last_cap", "r");
+    if (cf) {
+        if (fscanf(cf, "%d", &ct.cap_last) != 1) ct.cap_last = 40;
+        fclose(cf);
+    }
+
+    const char *netns = bsdulator_get_netns();
+    if (netns && netns[0]) {
+        snprintf(p, sizeof(p), "/var/run/netns/%s", netns);
+        ct.net_fd = open(p, O_RDONLY | O_CLOEXEC);
+        if (ct.net_fd < 0) {
+            BSD_ERROR("cannot open %s: %s", p, strerror(errno));
+            return -1;
+        }
+    }
+    snprintf(p, sizeof(p), "/proc/%d/ns/user", ns_pid);
+    ct.user_fd = open(p, O_RDONLY | O_CLOEXEC);
+    static const char *names[4] = { "mnt", "uts", "ipc", "cgroup" };
+    for (int i = 0; i < 4; i++) {
+        snprintf(p, sizeof(p), "/proc/%d/ns/%s", ns_pid, names[i]);
+        ct.ns_fd[i] = open(p, O_RDONLY | O_CLOEXEC);
+        /* The cgroup namespace is optional (older kernels) */
+        if (ct.ns_fd[i] < 0 && i < 3) {
+            BSD_ERROR("cannot open %s: %s", p, strerror(errno));
+            return -1;
+        }
+    }
+    if (ct.user_fd < 0) return -1;
+
+    bsdulator_set_rooted(1);
+    ct.binary = jail_visible_path(binary);
+    ct.argv = strip_argv(argv);
+    if (!ct.argv) return -1;
+
+    /* Children (the tracer) are born in the container's PID namespace */
+    snprintf(p, sizeof(p), "/proc/%d/ns/pid", ns_pid);
+    int pfd = open(p, O_RDONLY | O_CLOEXEC);
+    if (pfd < 0 || setns(pfd, CLONE_NEWPID) < 0) {
+        BSD_ERROR("cannot join the PID namespace of %d: %s", ns_pid, strerror(errno));
+        if (pfd >= 0) close(pfd);
+        return -1;
+    }
+    close(pfd);
+    BSD_INFO("tracer runs in the container: %s", ct.binary);
+    return 1;
+}
+
+static void ct_close(void) {
+    if (ct.net_fd >= 0) close(ct.net_fd);
+    if (ct.user_fd >= 0) close(ct.user_fd);
+    for (int i = 0; i < 4; i++) if (ct.ns_fd[i] >= 0) close(ct.ns_fd[i]);
+    ct.net_fd = ct.user_fd = ct.ns_fd[0] = ct.ns_fd[1] = ct.ns_fd[2] = ct.ns_fd[3] = -1;
+}
+
+void interceptor_container_front(void) {
+    ct_close();
+    /* Same host uid as the tracer: it can still signal it */
+    if (setgroups(0, NULL) < 0 || setresgid(ct.host_uid, ct.host_uid, ct.host_uid) < 0 ||
+        setresuid(ct.host_uid, ct.host_uid, ct.host_uid) < 0) {
+        fprintf(stderr, "bsdulator: cannot drop privileges: %s\n", strerror(errno));
+        _exit(127);
+    }
+}
+
+int interceptor_container_enter(void) {
+    static const int types[4] = { CLONE_NEWNS, CLONE_NEWUTS, CLONE_NEWIPC, CLONE_NEWCGROUP };
+    /* The network namespace belongs to the host: joined while host root */
+    if (ct.net_fd >= 0 && setns(ct.net_fd, CLONE_NEWNET) < 0) {
+        fprintf(stderr, "Failed to enter the network namespace: %s\n", strerror(errno));
+        return -1;
+    }
+    if (setns(ct.user_fd, CLONE_NEWUSER) < 0) {
+        fprintf(stderr, "Failed to enter the user namespace: %s\n", strerror(errno));
+        return -1;
+    }
+    for (int i = 0; i < 4; i++) {
+        if (ct.ns_fd[i] < 0) continue;
+        if (setns(ct.ns_fd[i], types[i]) < 0) {
+            fprintf(stderr, "Failed to enter a container namespace: %s\n", strerror(errno));
+            return -1;
+        }
+    }
+    ct_close();
+    if (setgroups(0, NULL) < 0 || setresgid(0, 0, 0) < 0 || setresuid(0, 0, 0) < 0) {
+        fprintf(stderr, "Failed to become container root: %s\n", strerror(errno));
+        return -1;
+    }
+    /*
+     * Capabilities, all within the container's user namespace. With
+     * no_new_privs an exec cannot give a program more than its parent's
+     * permitted set, so the tracer keeps Docker's set as permitted (what
+     * every container process has), not effective. It also has
+     * CAP_SYS_PTRACE, effective: a program that changes uid (an nginx
+     * worker becoming www) is no longer dumpable, and its memory can then
+     * only be read and written with it. Programs do not get it (it is not
+     * in the bounding set, which an exec applies), and cannot use it on
+     * the tracer (not dumpable).
+     */
+    if (drop_bounding(ct.cap_last) < 0) return -1;
+    if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) < 0) return -1;
+    struct __user_cap_header_struct h = { _LINUX_CAPABILITY_VERSION_3, 0 };
+    struct __user_cap_data_struct d[2];
+    memset(d, 0, sizeof(d));
+    for (size_t k = 0; k < sizeof(keep) / sizeof(keep[0]); k++)
+        d[keep[k] / 32].permitted |= 1u << (keep[k] % 32);
+    d[0].permitted |= 1u << 19;   /* CAP_SYS_PTRACE */
+    d[0].effective |= 1u << 19;
+    if (syscall(SYS_capset, &h, d) < 0) {
+        fprintf(stderr, "Failed to drop capabilities: %s\n", strerror(errno));
+        return -1;
+    }
+    if (prctl(PR_SET_DUMPABLE, 0, 0, 0, 0) < 0) return -1;
+    if (container_seccomp_install_tracer() < 0) {
+        fprintf(stderr, "Failed to install the tracer's seccomp filter: %s\n", strerror(errno));
+        return -1;
+    }
+    if (chdir("/") < 0) return -1;
+    ct.active = 1;
+    return 0;
+}
+
+static pid_t spawn_finish(pid_t pid) {
+    int status;
+    if (waitpid(pid, &status, 0) < 0) {
+        BSD_ERROR("waitpid() failed: %s", strerror(errno));
+        kill(pid, SIGKILL);
+        return -1;
+    }
+    if (!WIFSTOPPED(status)) {
+        BSD_ERROR("Child did not stop as expected (status=0x%x)", status);
+        kill(pid, SIGKILL);
+        return -1;
+    }
+    if (ptrace(PTRACE_SETOPTIONS, pid, NULL, PTRACE_OPTIONS) < 0) {
+        BSD_ERROR("ptrace(SETOPTIONS) failed: %s", strerror(errno));
+        kill(pid, SIGKILL);
+        return -1;
+    }
+    BSD_TRACE("Process spawned and ready, PID=%d", (int)pid);
+    return pid;
+}
+
+/* The program, from a tracer already inside the container */
+static pid_t spawn_in_container(char *const envp[]) {
+    pid_t pid = fork();
+    if (pid < 0) {
+        BSD_ERROR("fork() failed: %s", strerror(errno));
+        return -1;
+    }
+    if (pid == 0) {
+        if (ptrace(PTRACE_TRACEME, 0, NULL, NULL) < 0) {
+            perror("ptrace(TRACEME)");
+            _exit(127);
+        }
+        /* Syscalls that act on the whole host are refused */
+        if (container_seccomp_install() < 0) {
+            fprintf(stderr, "Failed to install the seccomp filter: %s\n", strerror(errno));
+            _exit(127);
+        }
+        raise(SIGSTOP);
+        execve(ct.binary, ct.argv, envp);
+        perror("execve");
+        _exit(127);
+    }
+    return spawn_finish(pid);
+}
+
 pid_t interceptor_spawn(const char *binary, char *const argv[], char *const envp[]) {
+    if (ct.active) return spawn_in_container(envp);
+
     BSD_TRACE("Spawning process: %s", binary);
     
     /* Get network namespace name if configured */
     const char *netns = bsdulator_get_netns();
+
+    /*
+     * Container namespaces (lochs starts a holder process per container).
+     * The PID namespace is joined by this tracer for its children only:
+     * the traced program and everything it starts get container ids, while
+     * the tracer keeps seeing host ids. Mount, UTS and IPC are joined in
+     * the child below.
+     */
+    int ns_pid = bsdulator_get_ns_pid();
+    int ns_fd[3] = { -1, -1, -1 };
+    int user_fd = -1;
+    int cap_last = 40;
+    const char *run_binary = binary;
+    char *const *run_argv = argv;
+    static const char *ns_name[3] = { "mnt", "uts", "ipc" };
+    static const int ns_type[3] = { CLONE_NEWNS, CLONE_NEWUTS, CLONE_NEWIPC };
+    if (ns_pid > 0) {
+        char p[64];
+        snprintf(p, sizeof(p), "/proc/%d/ns/pid", ns_pid);
+        int pfd = open(p, O_RDONLY | O_CLOEXEC);
+        if (pfd < 0 || setns(pfd, CLONE_NEWPID) < 0) {
+            BSD_ERROR("cannot join the PID namespace of %d: %s", ns_pid, strerror(errno));
+            if (pfd >= 0) close(pfd);
+            return -1;
+        }
+        close(pfd);
+        {
+            char mine[64] = "", theirs[64] = "";
+            snprintf(p, sizeof(p), "/proc/%d/ns/user", ns_pid);
+            ssize_t a1 = readlink("/proc/self/ns/user", mine, sizeof(mine) - 1);
+            ssize_t a2 = readlink(p, theirs, sizeof(theirs) - 1);
+            if (a1 > 0 && a2 > 0) {
+                mine[a1] = theirs[a2] = '\0';
+                if (strcmp(mine, theirs) != 0) user_fd = open(p, O_RDONLY | O_CLOEXEC);
+            }
+        }
+        for (int i = 0; i < 3; i++) {
+            snprintf(p, sizeof(p), "/proc/%d/ns/%s", ns_pid, ns_name[i]);
+            ns_fd[i] = open(p, O_RDONLY | O_CLOEXEC);
+            if (ns_fd[i] < 0) {
+                BSD_ERROR("cannot open %s: %s", p, strerror(errno));
+                return -1;
+            }
+        }
+        /* Read now: /proc is not mounted in the container */
+        FILE *cf = fopen("/proc/sys/kernel/cap_last_cap", "r");
+        if (cf) {
+            if (fscanf(cf, "%d", &cap_last) != 1) cap_last = 40;
+            fclose(cf);
+        }
+        /*
+         * A container whose holder did pivot_root has the FreeBSD root as
+         * its "/" and nothing of the host's filesystem. Its processes then
+         * use FreeBSD paths unchanged, and the host paths lochs passes on
+         * the command line are shortened to container paths.
+         */
+        const char *froot = bsdulator_get_freebsd_root();
+        struct stat hs, rs, me;
+        snprintf(p, sizeof(p), "/proc/%d/root/", ns_pid);
+        if (froot && froot[0] && stat(p, &hs) == 0 && stat(froot, &rs) == 0 &&
+            stat("/", &me) == 0 && hs.st_dev == rs.st_dev && hs.st_ino == rs.st_ino &&
+            !(me.st_dev == rs.st_dev && me.st_ino == rs.st_ino)) {
+            bsdulator_set_rooted(1);
+            run_binary = jail_visible_path(binary);
+            size_t n = 0;
+            while (argv[n]) n++;
+            char **na = calloc(n + 1, sizeof(char *));
+            if (!na) return -1;
+            for (size_t i = 0; i < n; i++) {
+                const char *v = jail_visible_path(argv[i]);
+                if (v == argv[i] && strncmp(argv[i], "path=", 5) == 0) {
+                    const char *pv = jail_visible_path(argv[i] + 5);
+                    if (pv != argv[i] + 5) {
+                        char *t = malloc(strlen(pv) + 6);
+                        if (t) {
+                            sprintf(t, "path=%s", pv);
+                            v = t;
+                        }
+                    }
+                }
+                na[i] = (char *)v;
+            }
+            run_argv = na;
+            BSD_INFO("container root is pivoted: running %s", run_binary);
+        }
+    }
     
     pid_t pid = fork();
     
@@ -815,54 +1236,76 @@ pid_t interceptor_spawn(const char *binary, char *const argv[], char *const envp
             _exit(127);
         }
         
-        /* Enter network namespace if specified */
+        /*
+         * Order matters. The network namespace belongs to the host, so it
+         * is joined while this process is still host root; then the
+         * container's user namespace, then the namespaces it owns.
+         */
         if (netns && netns[0]) {
             char netns_path[256];
             snprintf(netns_path, sizeof(netns_path), "/var/run/netns/%s", netns);
-            
             int netns_fd = open(netns_path, O_RDONLY);
             if (netns_fd < 0) {
                 fprintf(stderr, "Failed to open netns %s: %s\n", netns_path, strerror(errno));
                 _exit(127);
             }
-            
             if (setns(netns_fd, CLONE_NEWNET) < 0) {
                 fprintf(stderr, "Failed to enter netns %s: %s\n", netns, strerror(errno));
                 close(netns_fd);
                 _exit(127);
             }
-            
             close(netns_fd);
-            BSD_INFO("Entered network namespace: %s", netns);
+        }
+
+        if (user_fd >= 0 && setns(user_fd, CLONE_NEWUSER) < 0) {
+            fprintf(stderr, "Failed to enter user namespace: %s\n", strerror(errno));
+            _exit(127);
+        }
+
+        /* Enter the container's mount, UTS and IPC namespaces */
+        for (int i = 0; i < 3; i++) {
+            if (ns_fd[i] >= 0 && setns(ns_fd[i], ns_type[i]) < 0) {
+                fprintf(stderr, "Failed to enter %s namespace: %s\n", ns_name[i], strerror(errno));
+                _exit(127);
+            }
+        }
+
+        /* Become root of the container: its own host uid range, not 0 */
+        if (user_fd >= 0) {
+            if (setgroups(0, NULL) < 0 || setresgid(0, 0, 0) < 0 || setresuid(0, 0, 0) < 0) {
+                fprintf(stderr, "Failed to become container root: %s\n", strerror(errno));
+                _exit(127);
+            }
+        }
+
+        /*
+         * Container processes keep only the capabilities Docker's default
+         * profile keeps, and cannot gain privileges through exec. Root in
+         * a container then cannot load modules, mount, trace other
+         * processes, set the clock, or touch raw I/O on the host.
+         */
+        if (ns_pid > 0) {
+            if (drop_bounding(cap_last) < 0) _exit(127);
+            if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) < 0) {
+                fprintf(stderr, "Failed to set no_new_privs: %s\n", strerror(errno));
+                _exit(127);
+            }
+            /* Syscalls that act on the whole host are refused */
+            if (container_seccomp_install() < 0) {
+                fprintf(stderr, "Failed to install the seccomp filter: %s\n", strerror(errno));
+                _exit(127);
+            }
         }
         
         raise(SIGSTOP);
-        execve(binary, argv, envp);
+        execve(run_binary, run_argv, envp);
         perror("execve");
         _exit(127);
     }
-    
-    int status;
-    if (waitpid(pid, &status, 0) < 0) {
-        BSD_ERROR("waitpid() failed: %s", strerror(errno));
-        kill(pid, SIGKILL);
-        return -1;
-    }
-    
-    if (!WIFSTOPPED(status)) {
-        BSD_ERROR("Child did not stop as expected (status=0x%x)", status);
-        kill(pid, SIGKILL);
-        return -1;
-    }
-    
-    if (ptrace(PTRACE_SETOPTIONS, pid, NULL, PTRACE_OPTIONS) < 0) {
-        BSD_ERROR("ptrace(SETOPTIONS) failed: %s", strerror(errno));
-        kill(pid, SIGKILL);
-        return -1;
-    }
-    
-    BSD_TRACE("Process spawned and ready, PID=%d", (int)pid);
-    return pid;
+
+    for (int i = 0; i < 3; i++) if (ns_fd[i] >= 0) close(ns_fd[i]);
+    if (user_fd >= 0) close(user_fd);
+    return spawn_finish(pid);
 }
 
 int interceptor_attach(pid_t pid) {
@@ -1042,7 +1485,10 @@ int interceptor_skip_syscall(pid_t pid, int64_t retval) {
      * Linux convention uses negative errno in rax.
      * We need to translate for FreeBSD binaries.
      */
-    if (retval < 0 && retval > -4096) {
+    if (retval == SYSCALL_RET_MINUS_ONE) {
+        regs.rax = (uint64_t)-1;         /* Success with the value -1 */
+        regs.eflags &= ~0x1;
+    } else if (retval < 0 && retval > -4096) {
         /* This is an error - set CF and use positive errno */
         regs.rax = (uint64_t)abi_translate_errno(-retval);  /* Positive errno */
         regs.eflags |= 0x1;              /* Set carry flag (CF) */
@@ -1100,13 +1546,17 @@ ssize_t interceptor_write_mem(pid_t pid, const void *local, void *remote, size_t
 
 ssize_t interceptor_read_string(pid_t pid, char *local, const void *remote, size_t maxlen) {
     size_t i;
-    
+
+    if (maxlen == 0) return -1;
     for (i = 0; i < maxlen - 1; i += sizeof(long)) {
         errno = 0;
         long data = ptrace(PTRACE_PEEKDATA, pid, (char *)remote + i, NULL);
         if (errno != 0) {
+            /* Unterminated up to unreadable memory: what was read, no
+             * more (the rest of local is not the program's) */
+            local[i] = '\0';
             if (i == 0) return -1;
-            break;
+            return (ssize_t)i;
         }
         
         size_t remaining = maxlen - 1 - i;
@@ -1140,7 +1590,7 @@ static int fix_argv0_after_exec(pid_t pid) {
      * root filesystem. Translating argv[0] would create an invalid path.
      */
     int jid = jail_get_process_jid(pid);
-    if (jid > 0) {
+    if (jail_proc_own_root(pid)) {
         BSD_TRACE("fix_argv0: skipping for jailed process (jid=%d)", jid);
         return 0;
     }
@@ -1235,125 +1685,378 @@ static int fix_argv0_after_exec(pid_t pid) {
     
 
 /*
- * Rewrite execve for jailed processes to use the FreeBSD dynamic linker.
- * 
- * After chroot, when a jailed process tries to exec a FreeBSD binary like
- * /bin/sh, the Linux kernel can't find the FreeBSD interpreter at
- * /libexec/ld-elf.so.1 because it looks at the HOST filesystem, not the
- * chrooted one. The solution is to rewrite:
- *   execve("/bin/sh", argv, envp)
- * to:
- *   execve("/libexec/ld-elf.so.1", ["/libexec/ld-elf.so.1", "/bin/sh", ...], envp)
- * 
- * This way the kernel can find ld-elf.so.1 in the chroot and it will load /bin/sh.
- * 
- * Returns 1 if execve was rewritten, 0 if no rewrite needed, -1 on error.
+ * Rewrite execve of a FreeBSD program to go through the FreeBSD dynamic
+ * linker.
+ *
+ * bsdulator starts the first program as "ld-elf.so.1 <program>" and sets up
+ * the FreeBSD process environment for that layout. Every FreeBSD program a
+ * traced process starts later must be started the same way. In a jail the
+ * process is chrooted into the container, so the linker is the jail's
+ * /libexec/ld-elf.so.1; outside a jail it is <FreeBSD root>/libexec/
+ * ld-elf.so.1. So, in a jail:
+ *
+ *   execve("/bin/ls", ["ls", "-l"], envp)
+ * becomes
+ *   execve("/libexec/ld-elf.so.1",
+ *          ["/libexec/ld-elf.so.1", "-b", "/bin/ls", "--", "ls", "-l"], envp)
+ *
+ * "-b <exe>" makes rtld load <exe> and pass the next argument through as
+ * argv[0], so the program sees its original argv unchanged.
+ *
+ * What is exec'd decides the rewrite (the file is read through
+ * /proc/<pid>/root, so the path resolves inside the jail):
+ *   - a dynamic ELF program: rewritten as above;
+ *   - a "#!" script whose interpreter is a dynamic ELF program: rewritten
+ *     to run the interpreter, with the kernel's argv rules
+ *     ([interp, optional-arg, script, argv[1..]]);
+ *   - a static ELF program (/rescue), or anything else: left alone, so
+ *     the kernel runs it or fails with ENOEXEC and the shell falls back to
+ *     running the file as a script itself.
+ * Outside a jail only FreeBSD-branded ELF files (EI_OSABI 9) are
+ * rewritten, so host Linux programs still run natively, and a script's
+ * interpreter is looked up under the FreeBSD root.
+ *
+ * Returns 1 if execve was rewritten, 0 if no rewrite is needed, -1 on error
+ * (the original execve then runs unchanged).
  */
-static int rewrite_jailed_execve(pid_t pid, uint64_t *args) {
-    int jid = jail_get_process_jid(pid);
-    if (jid <= 0) {
-        return 0;  /* Not jailed, no rewrite needed */
+
+#define JAILED_LDELF        "/libexec/ld-elf.so.1"
+#define ELFOSABI_FREEBSD_   9
+#define JAILED_MAX_ARGS     65536
+#define JAILED_SCRATCH_MAX  (1024 * 1024)
+
+/* struct open_how for openat2(2), defined here for older headers */
+struct bsd_open_how {
+    uint64_t flags;
+    uint64_t mode;
+    uint64_t resolve;
+};
+#define BSD_RESOLVE_IN_ROOT 0x10
+#ifndef SYS_openat2
+#define SYS_openat2 437
+#endif
+
+/*
+ * Open path as the jailed process would see it: absolute paths (and
+ * absolute symlinks) resolve inside its root, relative ones from its cwd.
+ */
+static int open_in_process(pid_t pid, const char *path) {
+    char dir[64];
+    snprintf(dir, sizeof(dir), "/proc/%d/%s", (int)pid,
+             path[0] == '/' ? "root" : "cwd");
+    int dfd = open(dir, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (dfd < 0) return -1;
+
+    int fd = -1;
+    if (path[0] == '/') {
+        struct bsd_open_how how = {
+            .flags = O_RDONLY | O_CLOEXEC,
+            .mode = 0,
+            .resolve = BSD_RESOLVE_IN_ROOT,
+        };
+        fd = (int)syscall(SYS_openat2, dfd, path, &how, sizeof(how));
+        if (fd < 0 && errno == ENOSYS) {
+            /* Kernels before 5.6: absolute symlinks would escape, but
+             * plain paths still resolve correctly. */
+            fd = openat(dfd, path + 1, O_RDONLY | O_CLOEXEC);
+        }
+    } else {
+        fd = openat(dfd, path, O_RDONLY | O_CLOEXEC);
     }
-    
-    /* Read the path being exec'd */
+    close(dfd);
+    return fd;
+}
+
+typedef enum {
+    EXEC_OTHER,        /* not something we rewrite */
+    EXEC_ELF_DYNAMIC,  /* ELF with a PT_INTERP: needs ld-elf */
+    EXEC_ELF_STATIC,   /* ELF without PT_INTERP */
+    EXEC_SCRIPT,       /* "#!" line; interpreter in *interp, arg in *iarg */
+} exec_kind_t;
+
+/* Classify an exec target; for scripts, parse the "#!" line. */
+static exec_kind_t classify_exec(pid_t pid, const char *path,
+                                 char *interp, size_t interp_sz,
+                                 char *iarg, size_t iarg_sz, int *osabi) {
+    *osabi = -1;
+    int fd = open_in_process(pid, path);
+    if (fd < 0) return EXEC_OTHER;
+
+    /* Only rewrite what the kernel would run: a regular file with an
+     * execute bit. Anything else is left to the original execve, which
+     * fails with the right error (EACCES, ENOEXEC). Without this, running
+     * a script through its interpreter would skip the permission check. */
+    struct stat st;
+    if (fstat(fd, &st) < 0 || !S_ISREG(st.st_mode) ||
+        !(st.st_mode & (S_IXUSR | S_IXGRP | S_IXOTH))) {
+        close(fd);
+        return EXEC_OTHER;
+    }
+
+    unsigned char buf[256];
+    ssize_t n = pread(fd, buf, sizeof(buf) - 1, 0);
+    if (n < 4) {
+        close(fd);
+        return EXEC_OTHER;
+    }
+
+    if (n >= 2 && buf[0] == '#' && buf[1] == '!') {
+        close(fd);
+        buf[n] = '\0';
+        char *p = (char *)buf + 2;
+        char *eol = strchr(p, '\n');
+        if (eol) *eol = '\0';
+        while (*p == ' ' || *p == '\t') p++;
+        char *end = p;
+        while (*end && *end != ' ' && *end != '\t') end++;
+        size_t ilen = (size_t)(end - p);
+        if (ilen == 0 || ilen >= interp_sz) return EXEC_OTHER;
+        memcpy(interp, p, ilen);
+        interp[ilen] = '\0';
+        /* Like the kernel: the rest of the line is one optional argument,
+         * with surrounding blanks removed. */
+        p = end;
+        while (*p == ' ' || *p == '\t') p++;
+        size_t alen = strlen(p);
+        while (alen > 0 && (p[alen - 1] == ' ' || p[alen - 1] == '\t' ||
+                            p[alen - 1] == '\r'))
+            alen--;
+        if (alen >= iarg_sz) alen = iarg_sz - 1;
+        memcpy(iarg, p, alen);
+        iarg[alen] = '\0';
+        return EXEC_SCRIPT;
+    }
+
+    if (memcmp(buf, "\177ELF", 4) != 0 || n < 64 || buf[4] != 2 /* 64-bit */) {
+        close(fd);
+        return EXEC_OTHER;
+    }
+
+    *osabi = buf[7];  /* EI_OSABI: 9 = FreeBSD */
+    uint64_t phoff;
+    uint16_t phentsize, phnum;
+    memcpy(&phoff, buf + 32, sizeof(phoff));
+    memcpy(&phentsize, buf + 54, sizeof(phentsize));
+    memcpy(&phnum, buf + 56, sizeof(phnum));
+
+    exec_kind_t kind = EXEC_ELF_STATIC;
+    for (uint16_t i = 0; i < phnum && phentsize >= 4; i++) {
+        uint32_t p_type;
+        if (pread(fd, &p_type, sizeof(p_type),
+                  (off_t)(phoff + (uint64_t)i * phentsize)) != sizeof(p_type))
+            break;
+        if (p_type == 3 /* PT_INTERP */) {
+            kind = EXEC_ELF_DYNAMIC;
+            break;
+        }
+    }
+    close(fd);
+    return kind;
+}
+
+/* Append a string to the scratch buffer; returns its offset or -1. */
+static long scratch_add(char *scratch, size_t *used, const char *s) {
+    size_t len = strlen(s) + 1;
+    if (*used + len > JAILED_SCRATCH_MAX) return -1;
+    memcpy(scratch + *used, s, len);
+    long off = (long)*used;
+    *used += len;
+    return off;
+}
+
+static int rewrite_freebsd_execve(pid_t pid, uint64_t *args) {
+    int jid = jail_get_process_jid(pid);
+
+    /* The FreeBSD root as this process sees it: "" in a jail (chrooted) or
+     * a pivoted container, else the -r root on the host. */
+    char root[1024] = "";
+    if (!jail_proc_own_root(pid)) {
+        const char *r = bsdulator_get_freebsd_root();
+        if (!r || !r[0]) return 0;
+        /* Absolute, so it still works after the program changes directory */
+        char abs_root[PATH_MAX];
+        if (realpath(r, abs_root)) r = abs_root;
+        size_t rl = strlen(r);
+        while (rl > 1 && r[rl - 1] == '/') rl--;
+        if (rl >= sizeof(root)) return 0;
+        memcpy(root, r, rl);
+        root[rl] = '\0';
+    }
+    char ldelf[sizeof(root) + sizeof(JAILED_LDELF)];
+    snprintf(ldelf, sizeof(ldelf), "%s%s", root, JAILED_LDELF);
+
     char path_buf[1024];
     ssize_t path_len = interceptor_read_string(pid, path_buf, (const void *)args[0], sizeof(path_buf));
     if (path_len <= 0) {
-        BSD_WARN("rewrite_jailed_execve: failed to read path");
+        BSD_WARN("rewrite_freebsd_execve: failed to read path");
         return -1;
     }
-    
-    BSD_INFO("rewrite_jailed_execve: jailed process (jid=%d) exec'ing '%s'", jid, path_buf);
-    
-    /* Skip if already executing ld-elf.so.1 */
+
+    BSD_INFO("rewrite_freebsd_execve: process %d (jid=%d) exec'ing '%s'", (int)pid, jid, path_buf);
+
     if (strstr(path_buf, "ld-elf.so") != NULL) {
-        BSD_TRACE("rewrite_jailed_execve: already ld-elf, skipping");
+        BSD_TRACE("rewrite_freebsd_execve: already ld-elf, skipping");
         return 0;
     }
-    
-    /* Skip /rescue/ binaries - they are statically linked and don't need ld-elf */
-    if (strncmp(path_buf, "/rescue/", 8) == 0) {
-        BSD_TRACE("rewrite_jailed_execve: /rescue/ binary is static, skipping");
+
+    /*
+     * Outside a jail, an absolute path names a file in the FreeBSD root
+     * when it exists there. Path translation skips paths that also exist
+     * on the host, so without this "/usr/bin/cat" from a FreeBSD shell
+     * would run the host's Linux cat under the FreeBSD syscall layer.
+     */
+    if (root[0] && path_buf[0] == '/' &&
+        strncmp(path_buf, root, strlen(root)) != 0) {
+        char cand[sizeof(root) + sizeof(path_buf)];
+        snprintf(cand, sizeof(cand), "%s%s", root, path_buf);
+        int cfd = open_in_process(pid, cand);
+        if (cfd >= 0) {
+            close(cfd);
+            size_t clen = strlen(cand);
+            if (clen >= sizeof(path_buf)) return -1;
+            memcpy(path_buf, cand, clen + 1);
+            path_len = (ssize_t)clen;
+        }
+    }
+
+    char interp[1280] = "", iarg[256] = "";
+    int osabi = -1;
+    exec_kind_t kind = classify_exec(pid, path_buf, interp, 256,
+                                     iarg, sizeof(iarg), &osabi);
+    if (kind == EXEC_SCRIPT) {
+        /* Outside a jail, "#!/bin/sh" means the FreeBSD root's /bin/sh */
+        if (root[0] && interp[0] == '/' &&
+            strncmp(interp, root, strlen(root)) != 0) {
+            char full[sizeof(root) + sizeof(interp)];
+            snprintf(full, sizeof(full), "%s%s", root, interp);
+            size_t flen = strlen(full);
+            if (flen >= sizeof(interp)) return -1;
+            memcpy(interp, full, flen + 1);
+        }
+        char unused1[8], unused2[8];
+        int iosabi = -1;
+        exec_kind_t ik = classify_exec(pid, interp, unused1, sizeof(unused1),
+                                       unused2, sizeof(unused2), &iosabi);
+        if (ik != EXEC_ELF_DYNAMIC || (root[0] && iosabi != ELFOSABI_FREEBSD_)) {
+            BSD_TRACE("rewrite_freebsd_execve: script interpreter '%s' is not a dynamic ELF, leaving to kernel", interp);
+            return 0;
+        }
+    } else if (kind != EXEC_ELF_DYNAMIC || (root[0] && osabi != ELFOSABI_FREEBSD_)) {
+        BSD_TRACE("rewrite_freebsd_execve: '%s' is not a dynamic ELF, leaving to kernel", path_buf);
         return 0;
     }
-    
-    /* Get registers to find stack space */
+
+    /* Count the original argv */
+    uint64_t orig_argv = args[1];
+    size_t orig_argc = 0;
+    while (orig_argv && orig_argc < JAILED_MAX_ARGS) {
+        errno = 0;
+        long p = ptrace(PTRACE_PEEKDATA, pid, (void *)(orig_argv + orig_argc * 8), NULL);
+        if (errno != 0) {
+            BSD_WARN("rewrite_freebsd_execve: failed to read argv[%zu]", orig_argc);
+            return -1;
+        }
+        if (p == 0) break;
+        orig_argc++;
+    }
+    if (orig_argc >= JAILED_MAX_ARGS) {
+        BSD_WARN("rewrite_freebsd_execve: too many arguments");
+        return -1;
+    }
+
+    /*
+     * Build the new strings and argv in one local buffer, then copy it
+     * below the child's stack pointer (the address space is replaced by
+     * the exec, so that memory is free to use).
+     *   ld-elf -b <exe> -- <argv0> [script args] argv[1..] NULL
+     */
+    char *scratch = malloc(JAILED_SCRATCH_MAX);
+    if (!scratch) return -1;
+    size_t used = 0;
+    long off_ldelf = scratch_add(scratch, &used, ldelf);
+    long off_b = scratch_add(scratch, &used, "-b");
+    long off_dash = scratch_add(scratch, &used, "--");
+    long off_path = scratch_add(scratch, &used, path_buf);
+    long off_interp = -1, off_iarg = -1;
+    if (kind == EXEC_SCRIPT) {
+        off_interp = scratch_add(scratch, &used, interp);
+        if (iarg[0]) off_iarg = scratch_add(scratch, &used, iarg);
+    }
+    if (off_ldelf < 0 || off_b < 0 || off_dash < 0 || off_path < 0 ||
+        (kind == EXEC_SCRIPT && off_interp < 0) ||
+        (iarg[0] && kind == EXEC_SCRIPT && off_iarg < 0)) {
+        free(scratch);
+        return -1;
+    }
+    used = (used + 7) & ~(size_t)7;
+
+    size_t new_argc = 3 /* ld-elf -b exe */ + 1 /* -- */ + 1 /* argv0 */ +
+                      (kind == EXEC_SCRIPT ? (off_iarg >= 0 ? 2 : 1) : 0) +
+                      (orig_argc > 0 ? orig_argc - 1 : 0) + 1 /* NULL */;
+    size_t argv_bytes = new_argc * 8;
+    if (used + argv_bytes > JAILED_SCRATCH_MAX) {
+        free(scratch);
+        return -1;
+    }
+
     struct user_regs_struct regs;
     if (ptrace(PTRACE_GETREGS, pid, NULL, &regs) < 0) {
-        BSD_ERROR("rewrite_jailed_execve: failed to get regs");
+        BSD_ERROR("rewrite_freebsd_execve: failed to get regs");
+        free(scratch);
         return -1;
     }
-    
-    /* We need to:
-     * 1. Write "/libexec/ld-elf.so.1" to child's stack
-     * 2. Build new argv array: [ld-elf, original_path, original_argv[1:], NULL]
-     * 3. Update args[0] to point to ld-elf path
-     * 4. Update args[1] to point to new argv array
-     */
-    
-    const char *ldelf = "/libexec/ld-elf.so.1";
-    size_t ldelf_len = strlen(ldelf) + 1;
-    
-    /* Allocate stack space for new strings and argv */
-    uint64_t stack_top = (regs.rsp - 4096) & ~0xFULL;  /* Leave lots of room */
-    uint64_t ldelf_addr = stack_top;
-    uint64_t orig_path_addr = ldelf_addr + ldelf_len;
-    uint64_t new_argv_addr = (orig_path_addr + path_len + 1 + 15) & ~0x7ULL;  /* Align for pointers */
-    
-    /* Write ld-elf path */
-    if (interceptor_write_mem(pid, ldelf, (void *)ldelf_addr, ldelf_len) < 0) {
-        BSD_ERROR("rewrite_jailed_execve: failed to write ldelf path");
-        return -1;
-    }
-    
-    /* Write original path */
-    if (interceptor_write_mem(pid, path_buf, (void *)orig_path_addr, path_len + 1) < 0) {
-        BSD_ERROR("rewrite_jailed_execve: failed to write orig path");
-        return -1;
-    }
-    
-    /* Read original argv to copy remaining arguments */
-    uint64_t orig_argv = args[1];
-    uint64_t new_argv[32];  /* Max 32 args should be plenty */
-    int new_argc = 0;
-    
-    /* First two entries: ld-elf and original path */
-    new_argv[new_argc++] = ldelf_addr;
-    new_argv[new_argc++] = orig_path_addr;
-    
-    /* Copy remaining original argv entries (skip argv[0]) */
-    uint64_t argv_ptr;
-    int orig_idx = 1;  /* Start from argv[1] */
-    while (new_argc < 31) {
-        errno = 0;
-        argv_ptr = ptrace(PTRACE_PEEKDATA, pid, (void *)(orig_argv + orig_idx * 8), NULL);
-        if (errno != 0) {
-            BSD_WARN("rewrite_jailed_execve: failed to read argv[%d]", orig_idx);
-            break;
+    size_t total = used + argv_bytes;
+    uint64_t base = (regs.rsp - 4096 - total) & ~0xFULL;
+
+    uint64_t *nargv = (uint64_t *)(scratch + used);
+    size_t k = 0;
+    nargv[k++] = base + (uint64_t)off_ldelf;
+    nargv[k++] = base + (uint64_t)off_b;
+    if (kind == EXEC_SCRIPT) {
+        /* Load the interpreter; it sees [interp, arg?, script, argv[1..]] */
+        nargv[k++] = base + (uint64_t)off_interp;
+        nargv[k++] = base + (uint64_t)off_dash;
+        nargv[k++] = base + (uint64_t)off_interp;
+        if (off_iarg >= 0) nargv[k++] = base + (uint64_t)off_iarg;
+        nargv[k++] = base + (uint64_t)off_path;
+    } else {
+        /* Load the program; it sees its original argv[0] */
+        nargv[k++] = base + (uint64_t)off_path;
+        nargv[k++] = base + (uint64_t)off_dash;
+        if (orig_argc > 0) {
+            errno = 0;
+            long a0 = ptrace(PTRACE_PEEKDATA, pid, (void *)orig_argv, NULL);
+            nargv[k++] = errno == 0 ? (uint64_t)a0 : base + (uint64_t)off_path;
+        } else {
+            nargv[k++] = base + (uint64_t)off_path;
         }
-        new_argv[new_argc++] = argv_ptr;
-        if (argv_ptr == 0) break;  /* NULL terminator */
-        orig_idx++;
     }
-    
-    /* Ensure NULL terminator */
-    if (new_argc > 0 && new_argv[new_argc - 1] != 0) {
-        new_argv[new_argc++] = 0;
+    for (size_t i = 1; i < orig_argc; i++) {
+        errno = 0;
+        long a = ptrace(PTRACE_PEEKDATA, pid, (void *)(orig_argv + i * 8), NULL);
+        if (errno != 0) {
+            free(scratch);
+            return -1;
+        }
+        nargv[k++] = (uint64_t)a;
     }
-    
-    /* Write new argv array */
-    if (interceptor_write_mem(pid, new_argv, (void *)new_argv_addr, new_argc * 8) < 0) {
-        BSD_ERROR("rewrite_jailed_execve: failed to write new argv");
+    nargv[k++] = 0;
+
+    if (interceptor_write_mem(pid, scratch, (void *)base, used + k * 8) < 0) {
+        BSD_ERROR("rewrite_freebsd_execve: failed to write new argv");
+        free(scratch);
         return -1;
     }
-    
-    /* Update execve arguments */
-    args[0] = ldelf_addr;      /* path = /libexec/ld-elf.so.1 */
-    args[1] = new_argv_addr;   /* argv = [ld-elf, orig_path, ...] */
+    free(scratch);
+
+    args[0] = base + (uint64_t)off_ldelf;  /* path = /libexec/ld-elf.so.1 */
+    args[1] = base + used;                 /* argv = [ld-elf, -b, exe, --, ...] */
     /* args[2] (envp) stays the same */
-    
-    BSD_INFO("rewrite_jailed_execve: rewrote to: %s %s", ldelf, path_buf);
-    
+
+    if (kind == EXEC_SCRIPT)
+        BSD_INFO("rewrite_freebsd_execve: script '%s' -> %s -b %s", path_buf, ldelf, interp);
+    else
+        BSD_INFO("rewrite_freebsd_execve: rewrote to: %s -b %s", ldelf, path_buf);
     return 1;
 }
 
@@ -1375,7 +2078,7 @@ static int translate_freebsd_path(pid_t pid, int syscall_nr, uint64_t *args) {
      * resulting in paths like ./freebsd-root/bin/sh when /bin/sh is correct.
      */
     int jid = jail_get_process_jid(pid);
-    if (jid > 0) {
+    if (jail_proc_own_root(pid)) {
         BSD_TRACE("translate_freebsd_path: skipping for jailed process (jid=%d)", jid);
         return -1;
     }
@@ -1448,14 +2151,14 @@ static int translate_freebsd_path(pid_t pid, int syscall_nr, uint64_t *args) {
         return -1;
     }
 
-    /*
-     * CRITICAL: If the path already exists on the real filesystem,
-     * do NOT translate it. This handles cases where we're running
-     * binaries from /var/lib/lochs/images/ or other real paths.
-     */
-    if (access(path_buf, F_OK) == 0) {
-        BSD_TRACE("Path '%s' exists on real filesystem, skipping translation", path_buf);
-        return -1;
+    /* Already inside the FreeBSD root (e.g. the -r path itself) */
+    {
+        size_t rl = strlen(freebsd_root);
+        while (rl > 1 && freebsd_root[rl - 1] == '/') rl--;
+        if (strncmp(path_buf, freebsd_root, rl) == 0 &&
+            (path_buf[rl] == '/' || path_buf[rl] == '\0')) {
+            return -1;
+        }
     }
 
     /* Check if it's a path we should translate */
@@ -1490,7 +2193,23 @@ static int translate_freebsd_path(pid_t pid, int syscall_nr, uint64_t *args) {
     }
     
     snprintf(new_path, sizeof(new_path), "%.*s%s", (int)root_len, freebsd_root, path_buf);
-    
+
+    /*
+     * A FreeBSD program means the FreeBSD root's file. Fall back to the
+     * host's file only when the root has none and the host does (say,
+     * /etc/resolv.conf). Checking the host first made a FreeBSD shell
+     * searching PATH find host Linux programs such as /usr/bin/cat.
+     */
+    /* Program and library directories always mean the FreeBSD root: a
+     * host Linux binary or library cannot run under the FreeBSD layer. */
+    int host_fallback = strncmp(path_buf, "/etc/", 5) == 0 ||
+                        strncmp(path_buf, "/usr/share/", 11) == 0 ||
+                        strncmp(path_buf, "/tmp/", 5) == 0;
+    if (host_fallback && access(new_path, F_OK) != 0 && access(path_buf, F_OK) == 0) {
+        BSD_TRACE("Path '%s' is not in the FreeBSD root but exists on the host; using the host's", path_buf);
+        return -1;
+    }
+
     BSD_WARN("Path translation: '%s' -> '%s'", path_buf, new_path);
 
     /* Write the new path to the child's stack */
@@ -1531,9 +2250,22 @@ typedef struct {
     int active;          /* 1 = alive, 0 = exited */
     int in_syscall;      /* Toggle for syscall entry/exit */
     int skip_post_exec;  /* Skip phantom syscall stop after exec (per-process!) */
+    /* The syscall this process is inside (saved at entry, used at exit) */
+    int sc_valid;
+    uint64_t sc_raw_args[6];  /* arguments as the program passed them */
+    int first_stop;           /* next stop is the new child's initial one */
+    int initial_sigstop_due;  /* its initial SIGSTOP is still to come */
+    uint64_t sc_nr;
+    uint64_t sc_args[6];
+    size_t mmap_alignment;
+    size_t mmap_orig_size;
+    uint64_t mmap_alloc_size;
 } process_entry_t;
 
-static process_entry_t process_table[64];
+/* Every task the tracer follows (threads included); slots of ended ones
+ * are reused. One it cannot track is ended (interceptor_wait). */
+#define PROC_MAX 4096
+static process_entry_t process_table[PROC_MAX];
 static int process_count = 0;
 static pid_t main_pid = 0;  /* Track original/main process */
 
@@ -1552,15 +2284,48 @@ static process_entry_t* add_process(pid_t pid) {
         entry->active = 1;
         return entry;
     }
-    if (process_count < 64) {
+    /* Reuse the slot of an exited process, so long-running jails that
+     * start many processes (shell loops, forking servers) never run out. */
+    for (int i = 0; i < process_count; i++) {
+        if (!process_table[i].active) {
+            entry = &process_table[i];
+            break;
+        }
+    }
+    if (!entry && process_count < PROC_MAX) {
         entry = &process_table[process_count++];
+    }
+    if (entry) {
         entry->pid = pid;
         entry->active = 1;
         entry->in_syscall = 0;
+        entry->skip_post_exec = 0;
+        entry->sc_valid = 0;
+        entry->first_stop = 1;
+        entry->initial_sigstop_due = 0;
         BSD_TRACE("Added process %d to table (count=%d)", pid, process_count);
         return entry;
     }
     return NULL;
+}
+
+/*
+ * The process a new task belongs to: its thread-group leader for a thread,
+ * else its parent (both from /proc/<pid>/status). Returns 0 if unknown.
+ */
+static pid_t parent_of(pid_t pid) {
+    char path[64], line[128];
+    snprintf(path, sizeof(path), "/proc/%d/status", (int)pid);
+    FILE *f = fopen(path, "r");
+    if (!f) return 0;
+    pid_t tgid = 0, ppid = 0;
+    while (fgets(line, sizeof(line), f)) {
+        if (strncmp(line, "Tgid:", 5) == 0) tgid = (pid_t)atoi(line + 5);
+        else if (strncmp(line, "PPid:", 5) == 0) ppid = (pid_t)atoi(line + 5);
+    }
+    fclose(f);
+    if (tgid > 0 && tgid != pid) return tgid;
+    return ppid;
 }
 
 /* Mark a process as exited */
@@ -1570,6 +2335,13 @@ static void remove_process(pid_t pid) {
         entry->active = 0;
         BSD_TRACE("Marked process %d as exited", pid);
     }
+    /* Forget its jail membership too: the PID can be reused later by a
+     * process that is not in the jail. */
+    jail_forget_process(pid);
+    sig_proc_exit(pid);
+    kq_proc_exit(pid);
+    chain_proc_exit(pid);
+    freebsd_exe_path_forget(pid);
 }
 
 /* Count active processes */
@@ -1579,6 +2351,33 @@ static int count_active_processes(void) {
         if (process_table[i].active) count++;
     }
     return count;
+}
+
+static int main_exited = 0, main_exit_code = 0;
+static void (*main_exit_hook)(int) = NULL;
+
+void interceptor_set_main_exit_hook(void (*hook)(int exit_code)) {
+    main_exit_hook = hook;
+}
+
+/*
+ * The first traced process has exited with code. Returns 1 when tracing
+ * is over, 0 when others are still running and tracing goes on.
+ */
+static int on_main_exit(interceptor_state_t *state, int code) {
+    main_exited = 1;
+    main_exit_code = code;
+    state->exit_code = code;
+    int active = count_active_processes();
+    if (active == 0) {
+        state->running = false;
+        state->last_event = EVENT_EXIT;
+        return 1;
+    }
+    BSD_INFO("Main process exited (%d); still tracing %d processes", code, active);
+    if (main_exit_hook) main_exit_hook(code);
+    state->last_event = EVENT_NONE;
+    return 0;
 }
 
 /* Check if a process is active */
@@ -1626,7 +2425,7 @@ int interceptor_wait(interceptor_state_t *state) {
     int status;
     pid_t result;
     
-    result = waitpid(-1, &status, 0);
+    result = waitpid(-1, &status, __WALL);
     
     /* Update pid to the process that actually stopped */
     if (result > 0) {
@@ -1634,7 +2433,21 @@ int interceptor_wait(interceptor_state_t *state) {
         
         /* Auto-add to process table if not already there */
         if (!find_process(result)) {
-            add_process(result);
+            if (!add_process(result)) {
+                /* No room to track it: a task whose syscalls the tracer
+                 * cannot follow must not run at all */
+                BSD_ERROR("too many tasks to trace; ending %d", (int)result);
+                kill(result, SIGKILL);
+                state->last_event = EVENT_NONE;
+                return 0;
+            }
+            /* A new child can stop before its parent's fork event is
+             * seen; take its jail from the parent now. */
+            pid_t parent = parent_of(result);
+            if (parent > 0) {
+                jail_inherit_process(parent, result);
+                sig_proc_fork(parent, result);
+            }
         }
         
         /* Check if this is a newly forked child needing TLS setup */
@@ -1651,6 +2464,7 @@ int interceptor_wait(interceptor_state_t *state) {
         if (errno == ECHILD) {
             state->running = false;
             state->last_event = EVENT_EXIT;
+            if (main_exited) state->exit_code = main_exit_code;
             return 0;
         }
         BSD_ERROR("waitpid() failed: %s", strerror(errno));
@@ -1663,12 +2477,9 @@ int interceptor_wait(interceptor_state_t *state) {
         /* Mark this process as exited in our table */
         remove_process(state->pid);
         
-        if (state->pid == main_pid) {
-            /* Main process exited - we're done */
-            state->running = false;
-            state->last_event = EVENT_EXIT;
-            state->exit_code = WEXITSTATUS(status);
-            BSD_TRACE("Main process exited with code %d", state->exit_code);
+        if (state->pid == main_pid && !main_exited) {
+            /* Processes it started keep being traced until they exit */
+            on_main_exit(state, WEXITSTATUS(status));
             return 0;
         }
         
@@ -1680,7 +2491,7 @@ int interceptor_wait(interceptor_state_t *state) {
             /* No more processes - we're done */
             state->running = false;
             state->last_event = EVENT_EXIT;
-            state->exit_code = 0;
+            state->exit_code = main_exited ? main_exit_code : 0;
             return 0;
         }
         
@@ -1695,11 +2506,8 @@ int interceptor_wait(interceptor_state_t *state) {
         /* Mark this process as exited */
         remove_process(state->pid);
         
-        if (state->pid == main_pid) {
-            state->running = false;
-            state->last_event = EVENT_EXIT;
-            state->exit_code = 128 + WTERMSIG(status);
-            BSD_TRACE("Main process killed by signal %d", WTERMSIG(status));
+        if (state->pid == main_pid && !main_exited) {
+            on_main_exit(state, 128 + WTERMSIG(status));
             return 0;
         }
         
@@ -1710,7 +2518,7 @@ int interceptor_wait(interceptor_state_t *state) {
         if (active == 0) {
             state->running = false;
             state->last_event = EVENT_EXIT;
-            state->exit_code = 128 + WTERMSIG(status);
+            state->exit_code = main_exited ? main_exit_code : 128 + WTERMSIG(status);
             return 0;
         }
         
@@ -1734,11 +2542,21 @@ int interceptor_wait(interceptor_state_t *state) {
             
             struct user_regs_struct regs;
             if (ptrace(PTRACE_GETREGS, state->pid, NULL, &regs) < 0) {
+                if (errno == ESRCH) {
+                    /* Killed since it stopped (a sibling thread's
+                     * exit_group, a SIGKILL): its exit comes next */
+                    state->last_event = EVENT_NONE;
+                    return 0;
+                }
                 BSD_ERROR("Failed to get registers: %s", strerror(errno));
                 return -1;
             }
             
             set_in_syscall(state->pid, !get_in_syscall(state->pid));
+            {
+                process_entry_t *fe = find_process(state->pid);
+                if (fe) fe->first_stop = 0;
+            }
             
             if (get_in_syscall(state->pid)) {
                 state->last_event = EVENT_SYSCALL_ENTER;
@@ -1749,9 +2567,24 @@ int interceptor_wait(interceptor_state_t *state) {
                 state->args[3] = regs.r10;
                 state->args[4] = regs.r8;
                 state->args[5] = regs.r9;
+                process_entry_t *pe = find_process(state->pid);
+                if (pe) memcpy(pe->sc_raw_args, state->args, sizeof(pe->sc_raw_args));
             } else {
                 state->last_event = EVENT_SYSCALL_EXIT;
                 state->retval = (int64_t)regs.rax;
+                /*
+                 * FreeBSD reports success with the carry flag clear and
+                 * libc tests it (jb cerror). Linux returns with the flags
+                 * the program had before the syscall, so a stale CF made
+                 * successful syscalls look like failures with errno 0.
+                 * Clear it after a real syscall that succeeded. Emulated
+                 * syscalls (orig_rax == -1) set CF themselves.
+                 */
+                if ((int64_t)regs.orig_rax != -1 && (regs.eflags & 0x1) &&
+                    !((int64_t)regs.rax < 0 && (int64_t)regs.rax > -4096)) {
+                    regs.eflags &= ~0x1ULL;
+                    (void)ptrace(PTRACE_SETREGS, state->pid, NULL, &regs);
+                }
             }
             
             return 0;
@@ -1777,6 +2610,9 @@ int interceptor_wait(interceptor_state_t *state) {
                     
                     /* Add child to process table */
                     add_process((pid_t)child_pid);
+                    jail_inherit_process(state->pid, (pid_t)child_pid);
+                    sig_proc_fork(state->pid, (pid_t)child_pid);
+                    freebsd_exe_path_inherit(state->pid, (pid_t)child_pid);
                     
                     if (pending_count < 32) { 
                         pending_children[pending_count++] = child_pid; 
@@ -1795,6 +2631,9 @@ int interceptor_wait(interceptor_state_t *state) {
                     
                     /* Add child to process table */
                     add_process((pid_t)child_pid);
+                    jail_inherit_process(state->pid, (pid_t)child_pid);
+                    sig_proc_fork(state->pid, (pid_t)child_pid);
+                    freebsd_exe_path_inherit(state->pid, (pid_t)child_pid);
                     
                     if (pending_count < 32) { 
                         pending_children[pending_count++] = child_pid; 
@@ -1811,6 +2650,13 @@ int interceptor_wait(interceptor_state_t *state) {
                     
                     /* Add child to process table */
                     add_process((pid_t)clone_child_pid);
+                    jail_inherit_process(state->pid, (pid_t)clone_child_pid);
+                    if (thr_tgid((pid_t)clone_child_pid) == thr_tgid(state->pid))
+                        sig_thread_create(state->pid, (pid_t)clone_child_pid);
+                    else
+                        sig_proc_fork(state->pid, (pid_t)clone_child_pid);
+                    thr_on_clone(state->pid, (pid_t)clone_child_pid);
+                    freebsd_exe_path_inherit(state->pid, (pid_t)clone_child_pid);
                     
                     if (pending_count < 32) { 
                         pending_children[pending_count++] = clone_child_pid; 
@@ -1825,6 +2671,8 @@ int interceptor_wait(interceptor_state_t *state) {
                     BSD_INFO("Exec event for PID %d - setting up FreeBSD environment", state->pid);
                     set_in_syscall(state->pid, 0);
                     set_skip_post_exec(state->pid, 1);  /* Per-process flag! */
+                    sig_proc_exec(state->pid);
+                    kq_proc_exec(state->pid);
                     
                     /*
                      * CRITICAL: Skip all FreeBSD environment setup for jailed processes!
@@ -1886,13 +2734,41 @@ int interceptor_wait(interceptor_state_t *state) {
         /* Regular signal */
         state->last_event = EVENT_SIGNAL;
         state->signal = sig;
-        
+
+        process_entry_t *se = find_process(state->pid);
+        int first = se && se->first_stop;
+        if (se) se->first_stop = 0;
+        if (first) {
+            /* A new task's first stop. Set it up (a thr_new thread is
+             * pointed at its start function) whatever stopped it: a signal
+             * sent right after creation, such as pthread_kill(), has a
+             * lower number than the initial SIGSTOP and arrives first. */
+            if (!thr_on_first_stop(state->pid))
+                (void)thr_rfork_child_first_stop(state->pid);
+            if (sig != SIGSTOP && se) se->initial_sigstop_due = 1;
+        }
+        if (sig == SIGSTOP && (first || (se && se->initial_sigstop_due))) {
+            /* The initial stop under PTRACE_O_TRACEFORK: not delivered */
+            if (se) se->initial_sigstop_due = 0;
+            state->last_event = EVENT_NONE;
+            return 0;
+        }
+        siginfo_t gsi;
+        memset(&gsi, 0, sizeof(gsi));
+        if (ptrace(PTRACE_GETSIGINFO, state->pid, NULL, &gsi) < 0 && errno == EINVAL) {
+            /* Group-stop (job control), not a signal to deliver */
+            state->last_event = EVENT_NONE;
+            return 0;
+        }
+
         struct user_regs_struct regs;
-        if (ptrace(PTRACE_GETREGS, state->pid, NULL, &regs) == 0) {
-            BSD_TRACE("Signal %d at RIP=0x%llx RSP=0x%llx", 
-                    sig, (unsigned long long)regs.rip, 
+        if (ptrace(PTRACE_GETREGS, state->pid, NULL, &regs) == 0 &&
+            regs.rip != SIG_RETURN_MAGIC) {
+            BSD_TRACE("Signal %d at RIP=0x%llx RSP=0x%llx",
+                    sig, (unsigned long long)regs.rip,
                     (unsigned long long)regs.rsp);
-            if (sig == SIGSEGV || sig == SIGBUS) {
+            /* Only real faults (si_code > 0), not a kill(SIGSEGV) */
+            if ((sig == SIGSEGV || sig == SIGBUS) && gsi.si_code > 0) {
                 BSD_ERROR("CRASH: Signal %d at RIP=0x%llx",
                         sig, (unsigned long long)regs.rip);
                 BSD_ERROR("  RAX=0x%llx RBX=0x%llx RCX=0x%llx RDX=0x%llx",
@@ -1962,6 +2838,73 @@ static size_t pending_mmap_orig_size = 0;
 static uint64_t pending_mmap_alloc_size = 0;
 
 /*
+ * Several traced processes can be inside syscalls at once (a pipeline, a
+ * forking server), and their stops arrive interleaved. state->syscall_nr,
+ * state->args and the pending mmap fixup describe the last syscall ENTRY
+ * seen, of whichever process. Save them per process at entry and restore
+ * them at that process's exit, so exit handling (stat translation, mmap
+ * alignment, return translation) uses the right syscall.
+ */
+/*
+ * syscall(2) and __syscall(2): the number is the first argument and the
+ * rest shift down one, the last coming from the stack (as FreeBSD's
+ * cpu_fetch_syscall_args does). Unwrap them here, in the program's own
+ * registers, so the real call is handled exactly as if made directly: the
+ * tracer never runs a program's syscall in its own process. A nested
+ * indirect call becomes an unknown number (ENOSYS).
+ */
+#define FBSD_SYS___syscall 198
+static void unwrap_indirect(interceptor_state_t *state) {
+    struct user_regs_struct regs;
+    if (ptrace(PTRACE_GETREGS, state->pid, NULL, &regs) < 0) return;
+    uint64_t real = regs.rdi;
+    if (real == FBSD_SYS_syscall || real == FBSD_SYS___syscall) real = (uint64_t)-2;
+    uint64_t last = 0;
+    if (interceptor_read_mem(state->pid, &last, (const void *)(regs.rsp + 8), sizeof(last)) !=
+        (ssize_t)sizeof(last))
+        last = 0;
+    regs.orig_rax = real;
+    regs.rdi = regs.rsi;
+    regs.rsi = regs.rdx;
+    regs.rdx = regs.r10;
+    regs.r10 = regs.r8;
+    regs.r8 = regs.r9;
+    regs.r9 = last;
+    if (ptrace(PTRACE_SETREGS, state->pid, NULL, &regs) < 0) return;
+    state->syscall_nr = real;
+    state->args[0] = regs.rdi;
+    state->args[1] = regs.rsi;
+    state->args[2] = regs.rdx;
+    state->args[3] = regs.r10;
+    state->args[4] = regs.r8;
+    state->args[5] = regs.r9;
+    process_entry_t *pe = find_process(state->pid);
+    if (pe) memcpy(pe->sc_raw_args, state->args, sizeof(pe->sc_raw_args));
+}
+
+static void save_syscall_state(const interceptor_state_t *state) {
+    process_entry_t *e = find_process(state->pid);
+    if (!e) return;
+    e->sc_valid = 1;
+    e->sc_nr = state->syscall_nr;
+    memcpy(e->sc_args, state->args, sizeof(e->sc_args));
+    e->mmap_alignment = pending_mmap_alignment;
+    e->mmap_orig_size = pending_mmap_orig_size;
+    e->mmap_alloc_size = pending_mmap_alloc_size;
+}
+
+static void restore_syscall_state(interceptor_state_t *state) {
+    process_entry_t *e = find_process(state->pid);
+    if (!e || !e->sc_valid) return;
+    state->syscall_nr = e->sc_nr;
+    memcpy(state->args, e->sc_args, sizeof(e->sc_args));
+    pending_mmap_alignment = e->mmap_alignment;
+    pending_mmap_orig_size = e->mmap_orig_size;
+    pending_mmap_alloc_size = e->mmap_alloc_size;
+    e->sc_valid = 0;
+}
+
+/*
  * Fix mmap alignment after syscall returns.
  * FreeBSD MAP_ALIGNED(n) requests 2^n byte alignment.
  * Linux doesn't support this, so we over-allocate and carve out an aligned region.
@@ -2015,6 +2958,26 @@ static long fixup_mmap_alignment(pid_t pid __attribute__((unused)),
     return (long)aligned_addr;
 }
 
+/*
+ * Convert a socket address the kernel wrote (Linux layout: 16-bit family)
+ * to FreeBSD's (8-bit sa_len, 8-bit family; AF_INET6 is 28, not 10).
+ */
+static void sockaddr_out_to_freebsd(pid_t pid, uint64_t addr_ptr, uint64_t len_ptr) {
+    if (!addr_ptr || !len_ptr) return;
+    uint32_t len = 0;
+    if (interceptor_read_mem(pid, &len, (const void *)len_ptr, sizeof(len)) != sizeof(len) || len < 2)
+        return;
+    uint8_t a[128];
+    if (len > sizeof(a)) len = sizeof(a);
+    if (interceptor_read_mem(pid, a, (const void *)addr_ptr, len) != (ssize_t)len) return;
+    uint16_t fam;
+    memcpy(&fam, a, 2);
+    uint8_t f = fam == 10 ? 28 : (uint8_t)fam;  /* AF_INET6 */
+    a[0] = (uint8_t)len;
+    a[1] = f;
+    (void)interceptor_write_mem(pid, a, (void *)addr_ptr, len);
+}
+
 /* Main interception loop */
 int interceptor_run(interceptor_state_t *state) {
     /* Initialize process table */
@@ -2022,7 +2985,14 @@ int interceptor_run(interceptor_state_t *state) {
     process_count = 0;
     
     main_pid = state->pid;  /* Set global main_pid */
+    main_exited = 0;
+    main_exit_code = 0;
     add_process(main_pid);  /* Add main process to table */
+    {
+        process_entry_t *me = find_process(main_pid);
+        if (me) me->first_stop = 0;  /* its initial stop was consumed at spawn */
+    }
+    sig_proc_start(main_pid);
     
     BSD_INFO("Starting syscall interception for PID %d", (int)state->pid);
     
@@ -2056,7 +3026,28 @@ int interceptor_run(interceptor_state_t *state) {
                 
             case EVENT_SYSCALL_ENTER: {
                 state->syscall_count++;
-                
+
+                if (chain_busy(state->pid)) {
+                    /* A step of a syscall chain: already Linux */
+                    save_syscall_state(state);
+                    break;
+                }
+                if (kq_on_syscall_entry(state->pid)) {
+                    /* A step of a kevent/kqueue chain: already Linux */
+                    save_syscall_state(state);
+                    break;
+                }
+                if (sig_on_syscall_entry(state->pid, state->syscall_nr)) {
+                    /* The kernel resuming an interrupted sleep
+                     * (restart_syscall): a Linux syscall, run it as is. */
+                    save_syscall_state(state);
+                    break;
+                }
+
+                if (state->syscall_nr == FBSD_SYS_syscall ||
+                    state->syscall_nr == FBSD_SYS___syscall)
+                    unwrap_indirect(state);
+
                 int linux_nr;
                 syscall_result_t result = syscall_translate((int)state->syscall_nr, &linux_nr);
                 
@@ -2111,12 +3102,11 @@ int interceptor_run(interceptor_state_t *state) {
                 }
                 
                 /*
-                 * Special handling for execve in jailed processes:
-                 * Rewrite execve to go through the dynamic linker because
-                 * Linux can't find the FreeBSD interpreter inside the chroot.
+                 * Start FreeBSD programs through ld-elf.so.1, the way the
+                 * first program was started (see rewrite_freebsd_execve).
                  */
                 if ((int)state->syscall_nr == FBSD_SYS_execve) {
-                    int rewritten = rewrite_jailed_execve(state->pid, state->args);
+                    int rewritten = rewrite_freebsd_execve(state->pid, state->args);
                     if (rewritten > 0) {
                         /* Execve was rewritten, update args in child */
                         if (interceptor_set_args(state->pid, state->args) < 0) {
@@ -2132,7 +3122,10 @@ int interceptor_run(interceptor_state_t *state) {
                             BSD_TRACE("  Translating %llu -> %d",
                                       (unsigned long long)state->syscall_nr, linux_nr);
                             if (interceptor_set_syscall(state->pid, (uint64_t)linux_nr) < 0) {
-                                BSD_ERROR("Failed to set syscall number");
+                                /* Never let a FreeBSD number run as a
+                                 * Linux syscall: gone already, or ended */
+                                if (errno != ESRCH) BSD_ERROR("Failed to set syscall number");
+                                kill(state->pid, SIGKILL);
                             }
                         }
                         
@@ -2194,7 +3187,30 @@ int interceptor_run(interceptor_state_t *state) {
                                 case FBSD_SYS_setsockopt: actual_linux_nr = 54; break;  /* SYS_setsockopt */
                                 case FBSD_SYS_getsockopt: actual_linux_nr = 55; break;  /* SYS_getsockopt */
                                 case FBSD_SYS_jail_attach: actual_linux_nr = 161; break;  /* SYS_chroot - jail_attach rewrites to chroot */
+                                case FBSD_SYS_sigsuspend:  actual_linux_nr = SYS_rt_sigsuspend; break;
+                                case FBSD_SYS_procctl:     actual_linux_nr = SYS_prctl; break;
+                                case FBSD_SYS_mkfifo:      actual_linux_nr = SYS_mknod; break;
+                                case FBSD_SYS_wait6:       actual_linux_nr = SYS_wait4; break;
+                                case FBSD_SYS_ioctl:       actual_linux_nr = SYS_ioctl; break;
+                                case FBSD_SYS_fcntl:       actual_linux_nr = SYS_fcntl; break;
+                                case FBSD_SYS_sendmsg:     actual_linux_nr = SYS_sendmsg; break;
+                                case FBSD_SYS_recvmsg:     actual_linux_nr = SYS_recvmsg; break;
+                                case FBSD_SYS_utimensat:
+                                case FBSD_SYS_futimens:    actual_linux_nr = SYS_utimensat; break;
+                                case FBSD_SYS_futimes:     actual_linux_nr = SYS_futimesat; break;
+                                case 0:                    /* indirect syscall: handler set it */
+                                case FBSD_SYS_kqueue:
+                                case FBSD_SYS_kqueuex:
+                                case FBSD_SYS_kevent:
+                                case FBSD_SYS__umtx_op:
+                                case FBSD_SYS_thr_exit:    actual_linux_nr = -2; break;  /* handler set it */
+                                case FBSD_SYS_thr_new:
+                                case FBSD_SYS_rfork:       actual_linux_nr = SYS_clone; break;
+                                case FBSD_SYS_sigwait:
+                                case FBSD_SYS_sigtimedwait:
+                                case FBSD_SYS_sigwaitinfo: actual_linux_nr = SYS_rt_sigtimedwait; break;
                                 default:
+                                    actual_linux_nr = -1;
                                     BSD_ERROR("No Linux syscall mapping for emulated FreeBSD syscall %d",
                                               (int)state->syscall_nr);
                                     break;
@@ -2203,7 +3219,26 @@ int interceptor_run(interceptor_state_t *state) {
                             /* For setsockopt/getsockopt/socket, also update the args (translated) */
                             if ((int)state->syscall_nr == FBSD_SYS_setsockopt ||
                                 (int)state->syscall_nr == FBSD_SYS_getsockopt ||
-                                (int)state->syscall_nr == FBSD_SYS_socket) {
+                                (int)state->syscall_nr == FBSD_SYS_socket ||
+                                (int)state->syscall_nr == FBSD_SYS_thr_new ||
+                                (int)state->syscall_nr == FBSD_SYS_rfork ||
+                                (int)state->syscall_nr == FBSD_SYS_sendmsg ||
+                                (int)state->syscall_nr == FBSD_SYS_recvmsg ||
+                                (int)state->syscall_nr == FBSD_SYS_bind ||
+                                (int)state->syscall_nr == FBSD_SYS_connect ||
+                                (int)state->syscall_nr == FBSD_SYS_sendto ||
+                                (int)state->syscall_nr == FBSD_SYS_procctl ||
+                                (int)state->syscall_nr == FBSD_SYS_mkfifo ||
+                                (int)state->syscall_nr == FBSD_SYS_wait6 ||
+                                (int)state->syscall_nr == FBSD_SYS_ioctl ||
+                                (int)state->syscall_nr == FBSD_SYS_fcntl ||
+                                (int)state->syscall_nr == FBSD_SYS_sigsuspend ||
+                                (int)state->syscall_nr == FBSD_SYS_sigwait ||
+                                (int)state->syscall_nr == FBSD_SYS_sigtimedwait ||
+                                (int)state->syscall_nr == FBSD_SYS_sigwaitinfo ||
+                                (int)state->syscall_nr == FBSD_SYS_utimensat ||
+                                (int)state->syscall_nr == FBSD_SYS_futimens ||
+                                (int)state->syscall_nr == FBSD_SYS_futimes) {
                                 if (interceptor_set_args(state->pid, state->args) < 0) {
                                     BSD_ERROR("Failed to update args for sockopt syscall");
                                 }
@@ -2213,7 +3248,9 @@ int interceptor_run(interceptor_state_t *state) {
                                 BSD_TRACE("  Translating emulated syscall %llu -> %d",
                                           (unsigned long long)state->syscall_nr, actual_linux_nr);
                                 if (interceptor_set_syscall(state->pid, (uint64_t)actual_linux_nr) < 0) {
-                                    BSD_ERROR("Failed to set syscall number for emulated syscall");
+                                    if (errno != ESRCH)
+                                        BSD_ERROR("Failed to set syscall number for emulated syscall");
+                                    kill(state->pid, SIGKILL);
                                 }
                             }
                             state->translated_count++;
@@ -2236,10 +3273,30 @@ int interceptor_run(interceptor_state_t *state) {
                         interceptor_skip_syscall(state->pid, 0);
                         break;
                 }
+                save_syscall_state(state);
                 break;
             }
-            
+
             case EVENT_SYSCALL_EXIT: {
+                /* Another process may have entered a syscall since this
+                 * one did: handle the exit with this process's own syscall
+                 * number, arguments and pending mmap fixup. */
+                restore_syscall_state(state);
+                {
+                    int cr = chain_on_exit(state->pid);
+                    if (cr) {
+                        if (cr == 2) sig_after_syscall(state->pid, state->syscall_nr, state->args);
+                        break;
+                    }
+                }
+                {
+                    /* kevent/kqueue chains run several Linux syscalls */
+                    int kr = kq_on_syscall_exit(state->pid);
+                    if (kr) {
+                        if (kr == 2) sig_after_syscall(state->pid, FBSD_SYS_kevent, state->args);
+                        break;
+                    }
+                }
                 BSD_TRACE("EXIT syscall %llu = %lld (0x%llx)",
                           (unsigned long long)state->syscall_nr,
                           (long long)state->retval,
@@ -2332,45 +3389,21 @@ int interceptor_run(interceptor_state_t *state) {
                  * FreeBSD sockaddr_in: sin_len (1 byte), sin_family (1 byte), sa_data...
                  * We need to shift bytes to add the length prefix.
                  */
-                if (state->retval >= 0 && (int)state->syscall_nr == FBSD_SYS_recvfrom) {
-                    uint64_t addr_ptr = state->args[4];      /* sockaddr* */
-                    uint64_t addrlen_ptr = state->args[5];   /* socklen_t* */
-                    
-                    if (addr_ptr != 0 && addrlen_ptr != 0) {
-                        /* Read the actual length from addrlen_ptr */
-                        uint32_t actual_len = 0;
-                        struct iovec len_local = { &actual_len, sizeof(actual_len) };
-                        struct iovec len_remote = { (void *)addrlen_ptr, sizeof(actual_len) };
-                        
-                        if (process_vm_readv(state->pid, &len_local, 1, &len_remote, 1, 0) > 0 && actual_len > 0) {
-                            /* Read the Linux sockaddr */
-                            uint8_t linux_addr[128];
-                            if (actual_len > sizeof(linux_addr)) actual_len = sizeof(linux_addr);
-                            
-                            struct iovec addr_local = { linux_addr, actual_len };
-                            struct iovec addr_remote = { (void *)addr_ptr, actual_len };
-                            
-                            if (process_vm_readv(state->pid, &addr_local, 1, &addr_remote, 1, 0) > 0) {
-                                /* Linux sockaddr: family is 2 bytes at offset 0 */
-                                uint16_t linux_family;
-                                memcpy(&linux_family, linux_addr, 2);
-                                
-                                /* Build FreeBSD sockaddr: sin_len (1 byte), sin_family (1 byte), rest */
-                                uint8_t fbsd_addr[128];
-                                fbsd_addr[0] = (uint8_t)actual_len;  /* sin_len */
-                                fbsd_addr[1] = (uint8_t)linux_family; /* sin_family (low byte) */
-                                /* Copy rest of address (skip Linux's 2-byte family) */
-                                memcpy(fbsd_addr + 2, linux_addr + 2, actual_len - 2);
-                                
-                                BSD_TRACE("recvfrom: translating sockaddr family=%u len=%u",
-                                          linux_family, actual_len);
-                                
-                                /* Write FreeBSD sockaddr back */
-                                struct iovec out_local = { fbsd_addr, actual_len };
-                                struct iovec out_remote = { (void *)addr_ptr, actual_len };
-                                process_vm_writev(state->pid, &out_local, 1, &out_remote, 1, 0);
-                            }
-                        }
+                /* Socket addresses the kernel returned: Linux layout to
+                 * FreeBSD (sa_len byte, family numbers) */
+                if (state->retval >= 0) {
+                    switch ((int)state->syscall_nr) {
+                        case FBSD_SYS_recvfrom:
+                            sockaddr_out_to_freebsd(state->pid, state->args[4], state->args[5]);
+                            break;
+                        case FBSD_SYS_accept:
+                        case FBSD_SYS_accept4:
+                        case FBSD_SYS_getsockname:
+                        case FBSD_SYS_getpeername:
+                            sockaddr_out_to_freebsd(state->pid, state->args[1], state->args[2]);
+                            break;
+                        default:
+                            break;
                     }
                 }
 
@@ -2471,7 +3504,8 @@ int interceptor_run(interceptor_state_t *state) {
                             off += 80;
                             
                             /* f_fstypename (16 bytes) */
-                            strncpy((char *)(fbsd_statfs + off), "unknown", 16);
+                            /* a type vfs.conflist lists, for getvfsbyname */
+                            strncpy((char *)(fbsd_statfs + off), "ufs", 16);
                             off += 16;
                             
                             /* f_mntfromname (1024 bytes) */
@@ -2546,9 +3580,13 @@ int interceptor_run(interceptor_state_t *state) {
                             ssize_t nread = process_vm_readv(state->pid, &local_iov, 1, &remote_iov, 1, 0);
                             if (nread == (ssize_t)linux_bytes) {
                                 /* Translate to FreeBSD format */
+                                /* Never more than the program's buffer */
+                                size_t room = linux_bytes * 2;
+                                process_entry_t *dpe = find_process(state->pid);
+                                if (dpe && dpe->sc_raw_args[2] < room) room = dpe->sc_raw_args[2];
                                 int fbsd_bytes = abi_translate_dirents_to_freebsd(
                                     linux_buf, linux_bytes,
-                                    fbsd_buf, linux_bytes * 2);
+                                    fbsd_buf, room);
                                 
                                 if (fbsd_bytes > 0) {
                                     /* Write FreeBSD dirents back to child memory */
@@ -2573,26 +3611,77 @@ int interceptor_run(interceptor_state_t *state) {
                     }
                 }
 
-                long new_ret = syscall_translate_return((int)state->syscall_nr, state->retval);
-                if (new_ret != state->retval || (state->retval < 0 && state->retval > -4096)) {
-                    interceptor_set_return(state->pid, new_ret);
+                /*
+                 * A syscall interrupted by a signal returns one of the
+                 * kernel-internal ERESTART* codes. The kernel restarts it
+                 * (or turns it into EINTR) after the signal, using
+                 * orig_rax, which holds the Linux number we substituted at
+                 * entry; the restart would then be read as a FreeBSD
+                 * syscall number. Leave the code alone and put the FreeBSD
+                 * number back, so the restart is translated like a new
+                 * call. Translating the code itself leaked "error 513".
+                 */
+                if (state->retval == -512 /* ERESTARTSYS */ ||
+                    state->retval == -513 /* ERESTARTNOINTR */ ||
+                    state->retval == -514 /* ERESTARTNOHAND */) {
+                    /* Restart with the FreeBSD number and the arguments
+                     * the program passed (emulation may have changed them) */
+                    struct user_regs_struct rr;
+                    process_entry_t *pe = find_process(state->pid);
+                    if (ptrace(PTRACE_GETREGS, state->pid, NULL, &rr) == 0) {
+                        rr.orig_rax = state->syscall_nr;
+                        if (pe) {
+                            rr.rdi = pe->sc_raw_args[0];
+                            rr.rsi = pe->sc_raw_args[1];
+                            rr.rdx = pe->sc_raw_args[2];
+                            rr.r10 = pe->sc_raw_args[3];
+                            rr.r8  = pe->sc_raw_args[4];
+                            rr.r9  = pe->sc_raw_args[5];
+                        }
+                        (void)ptrace(PTRACE_SETREGS, state->pid, NULL, &rr);
+                    }
+                    break;
                 }
+                if (state->retval == -516 /* ERESTART_RESTARTBLOCK */) {
+                    /* An interrupted sleep. With no handler the kernel
+                     * resumes it through Linux restart_syscall, which the
+                     * next syscall entry lets through; a handler makes
+                     * it EINTR (see signal_emul.c). */
+                    sig_note_restart_block(state->pid);
+                    break;
+                }
+
+                /* interceptor_set_return() translates the errno itself
+                 * (Linux -> FreeBSD) and sets CF; translating it here too
+                 * converted it twice (EAGAIN 11 -> 35 -> 11 = EDEADLK). */
+                if (state->retval < 0 && state->retval > -4096) {
+                    interceptor_set_return(state->pid, state->retval);
+                }
+
+                /* sigreturn/setcontext, wait4 status, and signals the
+                 * syscall unblocked */
+                sig_after_syscall(state->pid, state->syscall_nr, state->args);
+                kq_after_syscall(state->pid, state->syscall_nr, state->args);
+                msg_after_syscall(state->pid, state->syscall_nr);
+                thr_after_syscall(state->pid, state->syscall_nr);
                 break;
             }
             
             case EVENT_SIGNAL:
                 BSD_TRACE("Signal %d received", state->signal);
                 
-                if (state->signal == SIGSEGV || state->signal == SIGBUS ||
-                    state->signal == SIGILL || state->signal == SIGFPE) {
-                    BSD_ERROR("Fatal signal %d - process will be terminated", state->signal);
-                    interceptor_continue_signal(state, state->signal);
-                    continue;
-                }
                 
+                /*
+                 * FreeBSD semantics: the signal module runs the
+                 * program's handler (building a FreeBSD signal frame),
+                 * defers it if blocked, or returns the Linux signal to
+                 * inject for the default action.
+                 */
                 {
-                    int sig = abi_translate_signal_to_freebsd(state->signal);
-                    interceptor_continue_signal(state, sig);
+                    int inj = sig_on_signal(state->pid, state->signal);
+                    if (inj == SIGSEGV || inj == SIGBUS || inj == SIGILL || inj == SIGFPE)
+                        BSD_INFO("Fatal signal %d - process will be terminated", inj);
+                    interceptor_continue_signal(state, inj);
                 }
                 continue;
                 

@@ -580,7 +580,17 @@ int jail_attach_process(pid_t pid, int jid) {
         return -EINVAL;
     }
     
-    /* Record the mapping */
+    /* Record the mapping (a process already in a jail moves to this one) */
+    for (int i = 0; i < jailed_proc_count; i++) {
+        if (jailed_procs[i].pid == pid) {
+            bsd_jail_t *old = jail_find_by_id(jailed_procs[i].jid);
+            if (old && old->attached_count > 0) old->attached_count--;
+            jailed_procs[i].jid = jid;
+            jail->attached_count++;
+            BSD_INFO("Attached pid %d to jail %d (%s)", pid, jid, jail->name);
+            return 0;
+        }
+    }
     if (jailed_proc_count < MAX_JAILED_PROCS) {
         jailed_procs[jailed_proc_count].pid = pid;
         jailed_procs[jailed_proc_count].jid = jid;
@@ -612,6 +622,47 @@ int jail_get_process_jid(pid_t pid) {
         }
     }
     return 0;  /* Not in a jail */
+}
+
+int jail_proc_own_root(pid_t pid) {
+    return bsdulator_is_rooted() || jail_get_process_jid(pid) > 0;
+}
+
+/*
+ * In a pivoted container the FreeBSD root is the process's "/", so a jail
+ * path recorded as the host path of that root (older lochs, or a path= the
+ * tracer saw before stripping) is shortened to what the process sees.
+ */
+const char *jail_visible_path(const char *path) {
+    if (!path || !bsdulator_is_rooted()) return path;
+    const char *r = bsdulator_get_freebsd_root();
+    if (!r) return path;
+    size_t rl = strlen(r);
+    while (rl > 1 && r[rl - 1] == '/') rl--;
+    if (rl <= 1 || strncmp(path, r, rl) != 0) return path;
+    if (path[rl] == 0) return "/";
+    if (path[rl] == '/') return path + rl;
+    return path;
+}
+
+void jail_inherit_process(pid_t parent, pid_t child) {
+    int jid = jail_get_process_jid(parent);
+    if (jid <= 0 || child <= 0) return;
+    if (jail_get_process_jid(child) == jid) return;
+    if (jail_attach_process(child, jid) == 0) {
+        BSD_INFO("pid %d inherits jail %d from parent %d", child, jid, parent);
+    }
+}
+
+void jail_forget_process(pid_t pid) {
+    for (int i = 0; i < jailed_proc_count; i++) {
+        if (jailed_procs[i].pid == pid) {
+            bsd_jail_t *jail = jail_find_by_id(jailed_procs[i].jid);
+            if (jail && jail->attached_count > 0) jail->attached_count--;
+            jailed_procs[i] = jailed_procs[--jailed_proc_count];
+            return;
+        }
+    }
 }
 
 /*
@@ -1076,7 +1127,7 @@ long emul_jail(pid_t pid, uint64_t args[6]) {
     struct iovec remote = { (void *)jail_addr, sizeof(fbsd_jail) };
     
     ssize_t n = process_vm_readv(pid, &local, 1, &remote, 1, 0);
-    if (n < 0) {
+    if (n != (ssize_t)sizeof(fbsd_jail)) {
         BSD_WARN("jail(): failed to read jail structure");
         return -EFAULT;
     }
@@ -1180,7 +1231,7 @@ long emul_jail_attach(pid_t pid, uint64_t args[6]) {
      * but tracing shows jexec does jail_attach FIRST, then chdir("/").
      * So we must chroot to the actual jail path, not ".".
      */
-    const char *chroot_path = jail->path;
+    const char *chroot_path = jail_visible_path(jail->path);
     size_t path_len = strlen(chroot_path) + 1;
     uint64_t path_addr = (regs.rsp - path_len - 128) & ~0xFULL;  /* Align to 16 bytes */
     
@@ -1691,7 +1742,12 @@ long emul_jail_set(pid_t pid, uint64_t args[6]) {
         }
         
         /* Setup virtual network stack if requested */
-        if (params.has_vnet && params.vnet) {
+        if (params.has_vnet && params.vnet && bsdulator_is_rooted()) {
+            /* A lochs container already has a network namespace of its
+             * own, and its unprivileged tracer cannot make another: the
+             * jail uses the container's */
+            BSD_INFO("jail_set(): vnet in a container: using the container's network");
+        } else if (params.has_vnet && params.vnet) {
             bsd_jail_t *new_jail = jail_find_by_id(jid);
             if (new_jail) {
                 new_jail->vnet = 1;

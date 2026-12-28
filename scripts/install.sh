@@ -12,7 +12,7 @@ set -euo pipefail
 REPO="dyber-pqc/bsdulator"
 INSTALL_DIR="/usr/local/bin"
 FREEBSD_ROOT="/opt/lochs/freebsd-root"
-FREEBSD_VERSION="14.2"
+FREEBSD_VERSION="15.2"
 FREEBSD_ARCH="amd64"
 BASE_URL="https://download.freebsd.org/releases/${FREEBSD_ARCH}/${FREEBSD_VERSION}-RELEASE"
 

@@ -6,6 +6,13 @@ CFLAGS = -Wall -Wextra -Werror -std=c11
 CFLAGS += -I$(INCDIR) -I$(SRCDIR)
 LDFLAGS = 
 
+# Sanitizer build (make fuzz-build): every memory error or undefined
+# behaviour in the tracer is reported and ends it
+ifdef SANITIZE
+CFLAGS += -O1 -g -fno-omit-frame-pointer -fsanitize=address,undefined -fno-sanitize-recover=undefined -Wno-format-truncation
+LDFLAGS += -fsanitize=address,undefined -static-libasan -static-libubsan
+endif
+
 # Directories
 SRCDIR = src
 INCDIR = include
@@ -20,7 +27,14 @@ SRCS = $(SRCDIR)/main.c \
        $(SRCDIR)/loader/elf_loader.c \
        $(SRCDIR)/abi/abi_translate.c \
        $(SRCDIR)/runtime/freebsd_runtime.c \
-       $(SRCDIR)/jail/jail.c
+       $(SRCDIR)/jail/jail.c \
+       $(SRCDIR)/signal/signal_emul.c \
+       $(SRCDIR)/kqueue/kqueue_emul.c \
+       $(SRCDIR)/net/msg_emul.c \
+       $(SRCDIR)/thread/chain.c \
+       $(SRCDIR)/thread/thread_emul.c \
+       $(SRCDIR)/jail/pidmap.c \
+       $(SRCDIR)/jail/seccomp.c
 
 # BSDulator object files
 OBJS = $(SRCS:$(SRCDIR)/%.c=$(OBJDIR)/%.o)
@@ -41,7 +55,9 @@ LOCHS_SRCS = $(SRCDIR)/lochs/lochs_main.c \
              $(SRCDIR)/lochs/lochs_dashboard.c \
              $(SRCDIR)/lochs/lochs_cp.c \
              $(SRCDIR)/lochs/lochs_export.c \
-             $(SRCDIR)/lochs/lochs_registry.c
+             $(SRCDIR)/lochs/lochs_registry.c \
+             $(SRCDIR)/lochs/lochs_exec.c \
+             $(SRCDIR)/lochs/lochs_ns.c
 
 # Lochs CLI object files
 LOCHS_OBJS = $(LOCHS_SRCS:$(SRCDIR)/%.c=$(OBJDIR)/%.o)
@@ -66,11 +82,13 @@ verbose: $(TARGET) $(LOCHS_TARGET)
 # Link BSDulator
 $(TARGET): $(OBJS)
 	@echo "  LINK    $@"
+	@mkdir -p $(dir $@)
 	@$(CC) $(OBJS) -o $@ $(LDFLAGS)
 
 # Link Lochs CLI
 $(LOCHS_TARGET): $(LOCHS_OBJS)
 	@echo "  LINK    $@"
+	@mkdir -p $(dir $@)
 	@$(CC) $(LOCHS_OBJS) -o $@ $(LDFLAGS)
 
 # Compile
@@ -88,6 +106,8 @@ $(OBJDIR)/loader/elf_loader.o: $(SRCDIR)/loader/elf_loader.c $(INCDIR)/bsdulator
 $(OBJDIR)/abi/abi_translate.o: $(SRCDIR)/abi/abi_translate.c $(INCDIR)/bsdulator.h $(INCDIR)/bsdulator/abi.h
 $(OBJDIR)/runtime/freebsd_runtime.o: $(SRCDIR)/runtime/freebsd_runtime.c $(SRCDIR)/runtime/freebsd_runtime.h $(INCDIR)/bsdulator.h
 $(OBJDIR)/jail/jail.o: $(SRCDIR)/jail/jail.c $(INCDIR)/bsdulator.h $(INCDIR)/bsdulator/jail.h
+$(OBJDIR)/signal/signal_emul.o: $(SRCDIR)/signal/signal_emul.c $(INCDIR)/bsdulator.h $(INCDIR)/bsdulator/signal_emul.h $(INCDIR)/bsdulator/interceptor.h
+$(OBJS): $(INCDIR)/bsdulator/signal_emul.h $(INCDIR)/bsdulator/kqueue_emul.h $(INCDIR)/bsdulator/msg_emul.h $(INCDIR)/bsdulator/chain.h $(INCDIR)/bsdulator/thread_emul.h
 
 # Dependencies - Lochs CLI
 $(OBJDIR)/lochs/lochs_main.o: $(SRCDIR)/lochs/lochs_main.c $(INCDIR)/bsdulator/lochs.h
@@ -106,11 +126,46 @@ $(OBJDIR)/lochs/lochs_dashboard.o: $(SRCDIR)/lochs/lochs_dashboard.c $(INCDIR)/b
 $(OBJDIR)/lochs/lochs_cp.o: $(SRCDIR)/lochs/lochs_cp.c $(INCDIR)/bsdulator/lochs.h
 $(OBJDIR)/lochs/lochs_export.o: $(SRCDIR)/lochs/lochs_export.c $(INCDIR)/bsdulator/lochs.h
 $(OBJDIR)/lochs/lochs_registry.o: $(SRCDIR)/lochs/lochs_registry.c $(INCDIR)/bsdulator/lochs.h
+$(OBJDIR)/lochs/lochs_exec.o: $(SRCDIR)/lochs/lochs_exec.c $(INCDIR)/bsdulator/lochs_exec.h
+$(LOCHS_OBJS): $(INCDIR)/bsdulator/lochs_exec.h $(INCDIR)/bsdulator/lochs_ns.h
+
+# Tracer fuzzing (tests/freebsd/syscall_fuzz.c, run by tests/fuzz_tracer.sh):
+# fuzz/bsdulator with AddressSanitizer and UBSan, built apart from the
+# normal binaries (the script pairs it with the normal lochs)
+fuzz-build:
+	@$(MAKE) --no-print-directory OBJDIR=obj-fuzz BINDIR=fuzz SANITIZE=1 fuzz/bsdulator
+
+# Unit tests for the no-shell exec helpers
+TEST_EXEC = $(BINDIR)/tests/test_lochs_exec
+$(TEST_EXEC): tests/test_lochs_exec.c $(OBJDIR)/lochs/lochs_exec.o
+	@echo "  LINK    $@"
+	@$(CC) $(CFLAGS) $^ -o $@ $(LDFLAGS)
+
+test-exec: $(TEST_EXEC)
+	@./$(TEST_EXEC)
+
+# Unit tests for signal, errno, wait4 and MSG_* translation
+TEST_SIGNAL = $(BINDIR)/tests/test_signal_map
+$(TEST_SIGNAL): tests/test_signal_map.c $(OBJDIR)/signal/signal_emul.o $(OBJDIR)/kqueue/kqueue_emul.o $(OBJDIR)/net/msg_emul.o $(OBJDIR)/abi/abi_translate.o $(OBJDIR)/thread/chain.o $(OBJDIR)/thread/thread_emul.o $(OBJDIR)/jail/pidmap.o
+	@echo "  LINK    $@"
+	@$(CC) $(CFLAGS) $^ -o $@ $(LDFLAGS)
+
+test-signal: $(TEST_SIGNAL)
+	@./$(TEST_SIGNAL)
+
+# Unit tests for the container seccomp filter
+TEST_SECCOMP = $(BINDIR)/tests/test_seccomp
+$(TEST_SECCOMP): tests/test_seccomp.c $(OBJDIR)/jail/seccomp.o
+	@echo "  LINK    $@"
+	@$(CC) $(CFLAGS) $^ -o $@ $(LDFLAGS)
+
+test-seccomp: $(TEST_SECCOMP)
+	@./$(TEST_SECCOMP)
 
 # Clean
 clean:
 	@echo "  CLEAN"
-	@rm -rf $(OBJDIR) $(TARGET) $(LOCHS_TARGET)
+	@rm -rf $(OBJDIR) $(TARGET) $(LOCHS_TARGET) $(TEST_EXEC) $(TEST_SIGNAL) $(TEST_SECCOMP) obj-fuzz fuzz
 
 # Install
 install: $(TARGET) $(LOCHS_TARGET)
@@ -168,7 +223,9 @@ help:
 	@echo "  package-deb     - Build .deb package"
 	@echo "  package-rpm     - Build .rpm package"
 	@echo "  test          - Run test suite"
+	@echo "  test-exec     - Run unit tests for the no-shell exec helpers"
+	@echo "  test-signal   - Run unit tests for signal number translation"
 	@echo "  setup-freebsd - Download FreeBSD base system"
 	@echo "  help          - Show this help"
 
-.PHONY: all debug verbose clean install install-service uninstall test setup-freebsd help package package-deb package-rpm
+.PHONY: all debug verbose fuzz-build clean install install-service uninstall test test-exec test-signal test-seccomp setup-freebsd help package package-deb package-rpm

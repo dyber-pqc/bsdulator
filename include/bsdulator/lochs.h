@@ -5,6 +5,8 @@
 #include <sys/types.h>
 #include <time.h>
 
+#include "bsdulator/lochs_exec.h"
+
 #define LOCHS_VERSION "0.3.6"
 #define LOCHS_MAX_NAME 64
 #define LOCHS_MAX_PATH 1024
@@ -269,6 +271,11 @@ lochs_jail_t *lochs_jail_find(const char *name);
 int lochs_jail_add(lochs_jail_t *jail);
 int lochs_jail_remove(const char *name);
 
+/* The environment the container's programs get: lochs_env_init() with the
+ * container's name as HOSTNAME, then its image ENV and -e variables.
+ * 0, or -1 (out of memory). Free it with lochs_env_free(). */
+int lochs_jail_env(const lochs_jail_t *jail, lochs_env_t *e);
+
 /* Storage management */
 int lochs_storage_init(void);
 int lochs_storage_create_container(lochs_jail_t *jail, const char *image_path);
@@ -312,7 +319,17 @@ int lochs_cgroup_destroy(const char *container_name);
 int lochs_cgroup_get_stats(const char *container_name);
 int lochs_cgroup_apply_limits(lochs_jail_t *jail);
 int lochs_cgroup_cleanup(lochs_jail_t *jail);
+/* A cgroup with these limits (0: the default for each) */
+int lochs_cgroup_setup(const char *name, int millicores, int weight,
+                       int64_t memory, int64_t swap, int pids);
+/* Put the caller in a container's cgroup, if it has one */
+int lochs_cgroup_join(const char *name);
+int64_t lochs_cgroup_default_memory(void);
+int lochs_cgroup_default_pids(void);
 int64_t lochs_parse_memory_size(const char *str);
+/* The official image catalog, entry i; 0 past the end (lochs_images.c) */
+int lochs_official_image_at(int i, const char **name, const char **tag, const char **desc,
+                            size_t *size_mb, int *alias);
 int lochs_parse_cpus(const char *str);
 
 /* Health check management (lochs_health.c) */
