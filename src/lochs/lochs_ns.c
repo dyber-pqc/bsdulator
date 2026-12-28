@@ -194,7 +194,9 @@ pid_t lochs_ns_start(const char *name, const char *root) {
             /* Host mounts made later (volumes) still reach the container;
              * nothing mounted inside leaks back to the host */
             mount(NULL, "/", NULL, MS_REC | MS_SLAVE, NULL);
-            sethostname(name, strlen(name));
+            if (sethostname(name, strlen(name)) != 0)
+                fprintf(stderr, "lochs: could not set hostname '%s': %s\n",
+                        name, strerror(errno));
             /* PID 1 sets up the filesystem: /proc must be mounted from
              * inside the PID namespace to show only its processes */
             int rp[2];
