@@ -1117,7 +1117,13 @@ static long emul_sysarch(pid_t pid, uint64_t args[6]) {
  * FreeBSD: long lpathconf(const char *path, int name)
  */
 
-/* FreeBSD pathconf names - map to Linux equivalents */
+/*
+ * FreeBSD pathconf names (sys/unistd.h) as Linux ones. The numbering
+ * differs from 1 on (FreeBSD _PC_LINK_MAX is 1, Linux's is 0), so no name
+ * passes through as it is. -1: no Linux equivalent, which FreeBSD reports
+ * as EINVAL, as it does for a name a file system does not support
+ * (_PC_ACL_*, _PC_MIN_HOLE_SIZE, ...).
+ */
 static int translate_pathconf_name(int fbsd_name) {
     switch (fbsd_name) {
         case 1:  return _PC_LINK_MAX;
@@ -1129,10 +1135,29 @@ static int translate_pathconf_name(int fbsd_name) {
         case 7:  return _PC_CHOWN_RESTRICTED;
         case 8:  return _PC_NO_TRUNC;
         case 9:  return _PC_VDISABLE;
-        case 14: return _PC_FILESIZEBITS;
-        case 15: return _PC_SYMLINK_MAX;
-        default: return fbsd_name;  /* Try direct mapping */
+        case 10: return _PC_ALLOC_SIZE_MIN;
+        case 12: return _PC_FILESIZEBITS;
+        case 14: return _PC_REC_INCR_XFER_SIZE;
+        case 15: return _PC_REC_MAX_XFER_SIZE;
+        case 16: return _PC_REC_MIN_XFER_SIZE;
+        case 17: return _PC_REC_XFER_ALIGN;
+        case 18: return _PC_SYMLINK_MAX;
+        case 53: return _PC_ASYNC_IO;
+        case 54: return _PC_PRIO_IO;
+        case 55: return _PC_SYNC_IO;
+        default: return -1;
     }
+}
+
+/*
+ * A pathconf result for the program. -1 with errno unchanged means "no
+ * limit" (glibc says so for _PC_REC_MAX_XFER_SIZE), and FreeBSD returns it
+ * as a successful -1: libarchive reads a 0 there as a 0-byte read buffer
+ * and archives every file as zeros. errno must be 0 before the call.
+ */
+static long pathconf_result(long ret, int err) {
+    if (ret != -1) return ret;
+    return err == 0 ? SYSCALL_RET_MINUS_ONE : -err;
 }
 
 /*
@@ -1158,10 +1183,11 @@ static long emul_pathconf(pid_t pid, uint64_t args[6]) {
     
     int linux_name = translate_pathconf_name(name);
     BSD_TRACE("pathconf: path=%s name=%d->%d", path, name, linux_name);
+    if (linux_name < 0) return -EINVAL;
     
+    errno = 0;
     long ret = pathconf(path, linux_name);
-    if (ret < 0) return -errno;
-    return ret;
+    return pathconf_result(ret, errno);
 }
 
 /*
@@ -1195,6 +1221,7 @@ static long emul_fpathconf(pid_t pid, uint64_t args[6]) {
     
     int linux_name = translate_pathconf_name(name);
     BSD_TRACE("fpathconf: fd=%d name=%d->%d", fd, name, linux_name);
+    if (linux_name < 0) return -EINVAL;
     
     /* The child's fd, and fpathconf on that */
     int our_fd = tracee_fd(pid, fd, O_RDONLY);
@@ -1203,16 +1230,16 @@ static long emul_fpathconf(pid_t pid, uint64_t args[6]) {
         return -errno;
     }
     
+    errno = 0;
     long ret = fpathconf(our_fd, linux_name);
     int saved_errno = errno;
     close(our_fd);
     
-    if (ret < 0) {
+    if (ret == -1 && saved_errno != 0)
         BSD_WARN("fpathconf: fpathconf failed: %s", strerror(saved_errno));
-        return -saved_errno;
-    }
-    BSD_TRACE("fpathconf: returning %ld", ret);
-    return ret;
+    else
+        BSD_TRACE("fpathconf: returning %ld", ret);
+    return pathconf_result(ret, saved_errno);
 }
 
 static long emul_lpathconf(pid_t pid, uint64_t args[6]) {
@@ -1225,23 +1252,24 @@ static long emul_lpathconf(pid_t pid, uint64_t args[6]) {
     
     int linux_name = translate_pathconf_name(name);
     BSD_TRACE("lpathconf: path=%s name=%d->%d", path, name, linux_name);
+    if (linux_name < 0) return -EINVAL;
     
     /* lpathconf doesn't follow symlinks - use lstat to check, then pathconf */
     /* Linux doesn't have lpathconf, so we open with O_NOFOLLOW|O_PATH and use fpathconf */
     int fd = open(path, O_PATH | O_NOFOLLOW);
     if (fd < 0) {
         /* If O_NOFOLLOW fails on symlink, that's expected - just use pathconf */
+        errno = 0;
         long ret = pathconf(path, linux_name);
-        if (ret < 0) return -errno;
-        return ret;
+        return pathconf_result(ret, errno);
     }
     
+    errno = 0;
     long ret = fpathconf(fd, linux_name);
     int saved_errno = errno;
     close(fd);
     
-    if (ret < 0) return -saved_errno;
-    return ret;
+    return pathconf_result(ret, saved_errno);
 }
 
 /*
