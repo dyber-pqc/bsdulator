@@ -825,7 +825,7 @@ void sig_after_syscall(pid_t pid, uint64_t nr, const uint64_t args[6]) {
         struct user_regs_struct r;
         if (ptrace(PTRACE_GETREGS, pid, NULL, &r) == 0 &&
             !(r.eflags & RFLAGS_CF) && (int64_t)r.rax > 0) {
-            int32_t st;
+            int32_t st = 0;
             if (rd(pid, &st, args[1], sizeof(st)) == 0) {
                 int32_t f = fbsd_wait_status(st);
                 if (f != st) (void)wr(pid, &f, args[1], sizeof(f));
@@ -1464,14 +1464,15 @@ long sig_emul_fcntl(pid_t pid, uint64_t args[6]) {
                 return -EINVAL;
             }
             if (wr(pid, &l, args[2], sizeof(l)) < 0) return -EFAULT;
-            if (i < 0) {
-                for (i = 0; i < MAX_FLOCK && flock_conv[i].pid; i++) {}
-                if (i == MAX_FLOCK) i = 0;
+            int slot = i;
+            if (slot < 0) {
+                for (slot = 0; slot < MAX_FLOCK && flock_conv[slot].pid; slot++) {}
+                if (slot >= MAX_FLOCK) slot = 0;
             }
-            flock_conv[i].pid = pid;
-            flock_conv[i].addr = args[2];
-            flock_conv[i].old = old;
-            flock_conv[i].sysid = f.l_sysid;
+            flock_conv[slot].pid = pid;
+            flock_conv[slot].addr = args[2];
+            flock_conv[slot].old = old;
+            flock_conv[slot].sysid = f.l_sysid;
         }
     }
     args[1] = (uint64_t)lcmd;

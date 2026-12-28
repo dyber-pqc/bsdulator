@@ -1724,10 +1724,11 @@ static long emul_realpathat(pid_t pid, uint64_t args[6]) {
     const char *froot = bsdulator_get_freebsd_root();
     char fabs[4096] = "";
     if (!jail_proc_own_root(pid) && froot && froot[0] && realpath(froot, fabs)) {
-        char cand[8192];
+        char cand[sizeof(fabs) + sizeof(absp)];
         snprintf(cand, sizeof(cand), "%s%s", fabs, absp);
-        if (access(cand, F_OK) == 0) {
-            snprintf(absp, sizeof(absp), "%s", cand);
+        size_t clen = strlen(cand);
+        if (clen < sizeof(absp) && access(cand, F_OK) == 0) {
+            memcpy(absp, cand, clen + 1);
             snprintf(rootdir, sizeof(rootdir), "%s", fabs);
         }
     }

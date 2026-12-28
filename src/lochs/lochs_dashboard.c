@@ -359,7 +359,8 @@ static int parse_request(const char *raw, int raw_len, http_request_t *req) {
     const char *hend = strstr(raw, "\r\n\r\n");
     if (!hend) hend = raw + raw_len;
     const char *line = strstr(raw, "\r\n");
-    while (line && line < hend) {
+    if (!line) return 0;
+    while (line < hend) {
         line += 2;
         const char *eol = strstr(line, "\r\n");
         if (!eol || eol > hend) eol = hend;

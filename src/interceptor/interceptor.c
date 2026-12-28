@@ -1909,9 +1909,10 @@ static int rewrite_freebsd_execve(pid_t pid, uint64_t *args) {
         int cfd = open_in_process(pid, cand);
         if (cfd >= 0) {
             close(cfd);
-            if (strlen(cand) >= sizeof(path_buf)) return -1;
-            snprintf(path_buf, sizeof(path_buf), "%s", cand);
-            path_len = (ssize_t)strlen(path_buf);
+            size_t clen = strlen(cand);
+            if (clen >= sizeof(path_buf)) return -1;
+            memcpy(path_buf, cand, clen + 1);
+            path_len = (ssize_t)clen;
         }
     }
 
@@ -1923,9 +1924,11 @@ static int rewrite_freebsd_execve(pid_t pid, uint64_t *args) {
         /* Outside a jail, "#!/bin/sh" means the FreeBSD root's /bin/sh */
         if (root[0] && interp[0] == '/' &&
             strncmp(interp, root, strlen(root)) != 0) {
-            char full[sizeof(interp)];
+            char full[sizeof(root) + sizeof(interp)];
             snprintf(full, sizeof(full), "%s%s", root, interp);
-            snprintf(interp, sizeof(interp), "%s", full);
+            size_t flen = strlen(full);
+            if (flen >= sizeof(interp)) return -1;
+            memcpy(interp, full, flen + 1);
         }
         char unused1[8], unused2[8];
         int iosabi = -1;

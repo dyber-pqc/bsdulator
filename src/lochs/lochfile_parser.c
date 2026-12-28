@@ -139,6 +139,7 @@ static int parse_duration(const char *s) {
  */
 static int parse_line(lochfile_context_t *ctx, const char *line, int line_num) {
     char *line_copy = strdup(line);
+    if (!line_copy) return -1;
     char *trimmed = trim(line_copy);
     
     /* Skip empty lines and comments */
@@ -189,7 +190,7 @@ static int parse_line(lochfile_context_t *ctx, const char *line, int line_num) {
     else if (strcmp(directive, "ENV") == 0) {
         if (ctx->env_count < 64) {
             /* Handle both "ENV KEY=value" and "ENV KEY value" */
-            char *eq = strchr(args, '=');
+            const char *eq = strchr(args, '=');
             if (eq) {
                 size_t key_len = (size_t)(eq - args);
                 if (key_len > 63) key_len = 63;
@@ -209,7 +210,7 @@ static int parse_line(lochfile_context_t *ctx, const char *line, int line_num) {
     }
     else if (strcmp(directive, "LABEL") == 0) {
         if (ctx->label_count < 32) {
-            char *eq = strchr(args, '=');
+            const char *eq = strchr(args, '=');
             if (eq) {
                 size_t key_len = (size_t)(eq - args);
                 if (key_len > 63) key_len = 63;
@@ -229,6 +230,7 @@ static int parse_line(lochfile_context_t *ctx, const char *line, int line_num) {
     }
     else if (strcmp(directive, "EXPOSE") == 0) {
         char *port_list = strdup(args);
+        if (!port_list) { free(line_copy); return -1; }
         char *saveptr;
         char *token = strtok_r(port_list, " \t,", &saveptr);
         while (token && ctx->expose_count < 32) {
@@ -266,6 +268,7 @@ static int parse_line(lochfile_context_t *ctx, const char *line, int line_num) {
         if (args[0] == '[') {
             /* JSON array format: ["/path1", "/path2"] */
             char *copy = strdup(args);
+            if (!copy) { free(line_copy); return -1; }
             char *p = copy + 1;  /* Skip [ */
             char *end = strrchr(p, ']');
             if (end) *end = '\0';
@@ -693,10 +696,13 @@ int lochs_build_from_lochfile(const char *lochfile_path, const char *context_dir
         }
 
         /* Resolve destination in build dir */
-        if (ctx.copies[i].dst[0] == '/') {
-            snprintf(dst_path, sizeof(dst_path), "%s%s", box.root, ctx.copies[i].dst);
-        } else {
-            snprintf(dst_path, sizeof(dst_path), "%s/%s", box.root, ctx.copies[i].dst);
+        int dn = snprintf(dst_path, sizeof(dst_path), "%s%s%s", box.root,
+                          ctx.copies[i].dst[0] == '/' ? "" : "/",
+                          ctx.copies[i].dst);
+        if (dn < 0 || (size_t)dn >= sizeof(dst_path)) {
+            fprintf(stderr, "  ✗ COPY destination path too long: %s\n",
+                    ctx.copies[i].dst);
+            continue;
         }
         
         /* Destinations may not climb out of the image root */
