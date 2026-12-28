@@ -13,6 +13,7 @@
 #include <string.h>
 #include <unistd.h>
 #include <errno.h>
+#include <limits.h>
 #include <time.h>
 #include <sys/types.h>
 #include <sys/ptrace.h>
@@ -181,7 +182,7 @@ static void set_exe_path(pid_t pid, const char *path) {
     /* Outside a jail the path is on the host under the FreeBSD root;
      * the program knows it without that prefix. */
     const char *root = bsdulator_get_freebsd_root();
-    char absroot[1024];
+    char absroot[PATH_MAX];  /* realpath needs PATH_MAX */
     if (root && root[0] && realpath(root, absroot)) {
         size_t rl = strlen(absroot);
         if (rl > 1 && strncmp(path, absroot, rl) == 0 && path[rl] == '/') path += rl;
