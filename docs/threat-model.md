@@ -118,6 +118,13 @@ and copies.
     `jail` binary.
   - `lochs build` RUN steps run in a throwaway container of their own,
     with the same isolation.
+- **The caller's environment stays on the host.** Host variables can hold
+  tokens and keys, so container programs (`lochs exec`, `start`'s CMD,
+  health checks, the dashboard's exec, `lochs build` RUN steps) get an
+  environment built for them, as Docker does: a FreeBSD `PATH`,
+  `HOME=/root`, `HOSTNAME`, `TERM` if set, then the image's `ENV` and the
+  container's `-e` variables. `bsdulator` keeps its own `BSDULATOR_*`
+  settings from the program.
 - **Files a container writes and Lochs reads back** (the jail registry)
   are parsed as untrusted data.
 - **Lochs storage (`/var/lib/lochs`) is root-only (0700).** Image layers
@@ -208,11 +215,14 @@ and copies.
     - the root mounted `nodev,nosuid`;
     - root-only storage and token;
     - the host's canary file, process and hostname untouched;
+    - a canary variable in the caller's environment not reaching
+      `lochs exec`, while the container's own `-e` variable does;
     - Lochs not following a container's symlink to a host file.
 - **Tracer fuzzing,** `tests/fuzz_tracer.sh`, sends hostile syscall
   arguments under AddressSanitizer and UBSan.
 - **Unit tests** cover the seccomp filter (`make test-seccomp`), the
-  signal and ABI translation, and the no-shell exec helpers.
+  signal and ABI translation, and the no-shell exec helpers and container
+  environments (`make test-exec`).
 
 ## Fallbacks that weaken isolation
 
@@ -254,5 +264,6 @@ All of it is on the branch `week2/bsdulator-root-per-container`:
 | Limits | cgroup limits on by default |
 | Tracer fuzzing | Fuzzing under sanitizers, and the fixes it and an audit found |
 | Container paths | Paths resolved inside containers; no host write privilege as container root |
+| Environment | Container programs get a Docker-like environment, none of the caller's variables |
 | Dashboard | API locked to its own page |
 | Mounts and ports | Container roots `nodev,nosuid`; port-forwarder connections as `nobody` |

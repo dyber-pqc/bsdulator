@@ -474,8 +474,22 @@ int main(int argc, char *argv[], char *envp[]) {
         return 1;
     }
     
-    /* Run the FreeBSD binary */
-    int result = bsdulator_run(binary, binary_argv, envp);
+    /* Run the FreeBSD binary. bsdulator's own settings (BSDULATOR_DEBUG
+     * and the like) are for bsdulator: the program does not get them. */
+    size_t nenv = 0;
+    while (envp[nenv]) nenv++;
+    char **prog_env = calloc(nenv + 1, sizeof(*prog_env));
+    if (!prog_env) {
+        fprintf(stderr, "Error: out of memory\n");
+        return 1;
+    }
+    size_t kept = 0;
+    for (size_t i = 0; i < nenv; i++) {
+        if (strncmp(envp[i], "BSDULATOR_", 10) != 0)
+            prog_env[kept++] = envp[i];
+    }
+    int result = bsdulator_run(binary, binary_argv, prog_env);
+    free(prog_env);
     
     /* Print statistics if requested */
     if (show_stats && global_state) {

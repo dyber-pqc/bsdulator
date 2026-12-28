@@ -5,6 +5,8 @@
 #include <sys/types.h>
 #include <time.h>
 
+#include "bsdulator/lochs_exec.h"
+
 #define LOCHS_VERSION "0.3.6"
 #define LOCHS_MAX_NAME 64
 #define LOCHS_MAX_PATH 1024
@@ -268,6 +270,11 @@ int lochs_state_load(void);
 lochs_jail_t *lochs_jail_find(const char *name);
 int lochs_jail_add(lochs_jail_t *jail);
 int lochs_jail_remove(const char *name);
+
+/* The environment the container's programs get: lochs_env_init() with the
+ * container's name as HOSTNAME, then its image ENV and -e variables.
+ * 0, or -1 (out of memory). Free it with lochs_env_free(). */
+int lochs_jail_env(const lochs_jail_t *jail, lochs_env_t *e);
 
 /* Storage management */
 int lochs_storage_init(void);

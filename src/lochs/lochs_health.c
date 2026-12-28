@@ -195,9 +195,18 @@ static int health_exec_check(const lochs_jail_t *jail,
     char *out = (output && output_size > 0) ? output : scratch;
     size_t out_size = (output && output_size > 0) ? output_size : sizeof(scratch);
 
+    /* The container's environment, none of the monitor's */
+    lochs_env_t cenv;
+    if (lochs_jail_env(jail, &cenv) < 0) {
+        safe_strcpy(out, "out of memory", out_size);
+        return 1;
+    }
     int timed_out = 0;
+    lochs_set_child_env(cenv.v);
     int ret = lochs_capture_timeout(argv, out, out_size,
                                     jail->healthcheck.timeout, &timed_out);
+    lochs_set_child_env(NULL);
+    lochs_env_free(&cenv);
     if (ret < 0) {
         safe_strcpy(out, "failed to run health check", out_size);
         return 1;

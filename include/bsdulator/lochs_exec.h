@@ -111,4 +111,41 @@ const char *lochs_bsdulator_path(void);
  */
 void lochs_fprint_shell_quoted(FILE *f, const char *value);
 
+/*
+ * The environment of a program run in a container, as Docker gives one:
+ * nothing of the caller's environment (which may hold secrets) but what
+ * lochs_env_init() puts there and the container's own variables.
+ */
+typedef struct {
+    char **v;       /* "KEY=value" strings, NULL-terminated (for execve) */
+    int n;
+    int cap;
+} lochs_env_t;
+
+/* FreeBSD's default PATH, as root has it */
+#define LOCHS_CONTAINER_PATH \
+    "/sbin:/bin:/usr/sbin:/usr/bin:/usr/local/sbin:/usr/local/bin"
+
+/*
+ * Start an environment with PATH (LOCHS_CONTAINER_PATH), HOME=/root,
+ * HOSTNAME=hostname (if not NULL), and TERM if the caller has it. Also
+ * bsdulator's own debug settings (BSDULATOR_DEBUG, BSDULATOR_KEEP_STDERR)
+ * if set: bsdulator reads them and keeps them from the program.
+ * Returns 0, or -1 (out of memory; e is then empty).
+ */
+int lochs_env_init(lochs_env_t *e, const char *hostname);
+
+/* Set key to value, replacing an earlier value of key. 0 or -1. */
+int lochs_env_set(lochs_env_t *e, const char *key, const char *value);
+
+void lochs_env_free(lochs_env_t *e);
+
+/*
+ * The environment programs started by lochs_run() and the capture and tee
+ * helpers get from now on (execvpe; PATH lookup still uses lochs' own).
+ * NULL, the default, is lochs' own environment. Set it around a run of a
+ * container program and set it back to NULL after.
+ */
+void lochs_set_child_env(char *const envp[]);
+
 #endif /* LOCHS_EXEC_H */

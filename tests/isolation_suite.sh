@@ -22,8 +22,10 @@
 # seccomp and the container's cgroup; the tracer holds only
 # CAP_SYS_PTRACE; the root is mounted nodev,nosuid; storage and the
 # dashboard token are root-only; the host's canary file, canary process
-# and hostname are untouched; Lochs does not follow a container's
-# symlink to a host file.
+# and hostname are untouched; a canary variable in the caller's
+# environment does not reach "lochs exec", but the container's own -e
+# variable does; Lochs does not follow a container's symlink to a host
+# file.
 
 set -u
 NAME=${ISOLATION_CONTAINER:-isocheck}
@@ -135,6 +137,17 @@ for d in images containers volumes; do
 done
 [ -f /var/lib/lochs/dashboard.token ] && check "the dashboard token is root-only" '[ "$(stat -c %a /var/lib/lochs/dashboard.token)" = 600 ]'
 wait "$EXECPID" 2>/dev/null
+
+echo "== the container's environment"
+# A variable in the caller's environment (where tokens and keys live) must
+# not reach the container; the container's own -e variable must
+ENVCANARY="lochs-env-canary-$$"
+CENV=$(LOCHS_ISOLATION_ENV_CANARY="$ENVCANARY" lochs exec "$NAME" /usr/bin/env 2>&1)
+check "exec ran env" 'echo "$CENV" | grep -q "^PATH="'
+check "the caller's canary variable does not reach the container" \
+    '! echo "$CENV" | grep -q -e LOCHS_ISOLATION_ENV_CANARY -e "$ENVCANARY"'
+check "the container's own -e variable does" 'echo "$CENV" | grep -qx "ISOLATION=1"'
+check "HOME is the container's (/root)" 'echo "$CENV" | grep -qx "HOME=/root"'
 
 echo "== Lochs on the host and the container's symlinks"
 # The container points lochs' own env file at the host canary; the next

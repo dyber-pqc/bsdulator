@@ -12,6 +12,7 @@
 #include <signal.h>
 #include <time.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
 #include <sys/fsuid.h>
@@ -25,6 +26,86 @@
 #define LOCHS_SELF_PATH_MAX 4096
 
 #include "bsdulator/lochs_exec.h"
+
+/* ---------------------------------------------------------------------
+ * Container environments
+ *
+ * A program run in a container gets an environment built for it, never
+ * lochs' own: the caller's variables (tokens, keys, WSL and desktop
+ * settings) stay on the host.
+ * ------------------------------------------------------------------- */
+
+static char *const *child_env = NULL;
+
+void lochs_set_child_env(char *const envp[]) {
+    child_env = envp;
+}
+
+/* In a child: exec argv with the environment set for it, if any */
+static void exec_child(const char *const argv[]) {
+    if (child_env)
+        execvpe(argv[0], (char *const *)argv, child_env);
+    else
+        execvp(argv[0], (char *const *)argv);
+}
+
+void lochs_env_free(lochs_env_t *e) {
+    if (!e) return;
+    for (int i = 0; i < e->n; i++) free(e->v[i]);
+    free(e->v);
+    e->v = NULL;
+    e->n = e->cap = 0;
+}
+
+int lochs_env_set(lochs_env_t *e, const char *key, const char *value) {
+    if (!e || !key || !key[0] || strchr(key, '=') || !value) return -1;
+    size_t klen = strlen(key);
+    char *entry = malloc(klen + 1 + strlen(value) + 1);
+    if (!entry) return -1;
+    sprintf(entry, "%s=%s", key, value);
+
+    for (int i = 0; i < e->n; i++) {
+        if (strncmp(e->v[i], key, klen) == 0 && e->v[i][klen] == '=') {
+            free(e->v[i]);
+            e->v[i] = entry;
+            return 0;
+        }
+    }
+    if (e->n + 1 >= e->cap) {
+        int cap = e->cap ? e->cap * 2 : 16;
+        char **v = realloc(e->v, (size_t)cap * sizeof(*v));
+        if (!v) {
+            free(entry);
+            return -1;
+        }
+        e->v = v;
+        e->cap = cap;
+    }
+    e->v[e->n++] = entry;
+    e->v[e->n] = NULL;
+    return 0;
+}
+
+int lochs_env_init(lochs_env_t *e, const char *hostname) {
+    static const char *const passed[] = {
+        "TERM", "BSDULATOR_DEBUG", "BSDULATOR_KEEP_STDERR", NULL
+    };
+    e->v = NULL;
+    e->n = e->cap = 0;
+    int r = 0;
+    r |= lochs_env_set(e, "PATH", LOCHS_CONTAINER_PATH);
+    r |= lochs_env_set(e, "HOME", "/root");
+    if (hostname && hostname[0]) r |= lochs_env_set(e, "HOSTNAME", hostname);
+    for (int i = 0; passed[i]; i++) {
+        const char *v = getenv(passed[i]);
+        if (v) r |= lochs_env_set(e, passed[i], v);
+    }
+    if (r) {
+        lochs_env_free(e);
+        return -1;
+    }
+    return 0;
+}
 
 static int wait_status(pid_t pid) {
     int status;
@@ -162,7 +243,7 @@ int lochs_run_in_cgroup(const char *const argv[], const char *cgroup_procs,
         }
         if (flags & LOCHS_RUN_AS_CROOT)
             become_croot();
-        execvp(argv[0], (char *const *)argv);
+        exec_child(argv);
         _exit(127);
     }
     if (flags & LOCHS_RUN_NOWAIT) return (int)pid;
@@ -194,7 +275,7 @@ static int capture(const char *const argv[], char *out, size_t outsz,
         else
             redirect_to_devnull(STDERR_FILENO);
         close(fds[1]);
-        execvp(argv[0], (char *const *)argv);
+        exec_child(argv);
         _exit(127);
     }
 
@@ -245,7 +326,7 @@ int lochs_run_tee(const char *const argv[], const char *log_path) {
         dup2(fds[1], STDOUT_FILENO);
         dup2(fds[1], STDERR_FILENO);
         close(fds[1]);
-        execvp(argv[0], (char *const *)argv);
+        exec_child(argv);
         _exit(127);
     }
 
@@ -302,7 +383,7 @@ int lochs_capture_timeout(const char *const argv[], char *out, size_t outsz,
         dup2(fds[1], STDOUT_FILENO);
         dup2(fds[1], STDERR_FILENO);
         close(fds[1]);
-        execvp(argv[0], (char *const *)argv);
+        exec_child(argv);
         _exit(127);
     }
 

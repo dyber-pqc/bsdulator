@@ -255,6 +255,33 @@ static int parse_env_var(const char *str, char *key, size_t key_size, char *valu
     return env_key_valid(key) ? 0 : -1;
 }
 
+/* Set a container variable, replacing an earlier one (from the image) of
+ * the same name. -1 if there is no room. */
+static int jail_env_put(lochs_jail_t *jail, const char *key, const char *value) {
+    for (int i = 0; i < jail->env_count; i++) {
+        if (strcmp(jail->env_keys[i], key) == 0) {
+            safe_strcpy(jail->env_values[i], value, sizeof(jail->env_values[0]));
+            return 0;
+        }
+    }
+    if (jail->env_count >= LOCHS_MAX_ENV) return -1;
+    safe_strcpy(jail->env_keys[jail->env_count], key, sizeof(jail->env_keys[0]));
+    safe_strcpy(jail->env_values[jail->env_count], value, sizeof(jail->env_values[0]));
+    jail->env_count++;
+    return 0;
+}
+
+int lochs_jail_env(const lochs_jail_t *jail, lochs_env_t *e) {
+    if (lochs_env_init(e, jail->name) < 0) return -1;
+    for (int i = 0; i < jail->env_count; i++) {
+        if (lochs_env_set(e, jail->env_keys[i], jail->env_values[i]) < 0) {
+            lochs_env_free(e);
+            return -1;
+        }
+    }
+    return 0;
+}
+
 /*
  * Parse port mapping string "host:container" or "host:container/proto"
  * Returns 0 on success, -1 on error
@@ -340,6 +367,11 @@ static void load_image_metadata(lochs_jail_t *jail, const char *image_path) {
             jail->healthcheck.start_period = atoi(value);
         } else if (strcmp(key, "healthcheck.none") == 0) {
             jail->healthcheck.enabled = 0;
+        } else if (strncmp(key, "env.", 4) == 0 && env_key_valid(key + 4)) {
+            /* The image's ENV: the container's programs get it */
+            if (jail_env_put(jail, key + 4, value) < 0)
+                fprintf(stderr, "Warning: image ENV %s dropped (more than %d variables)\n",
+                        key + 4, LOCHS_MAX_ENV);
         }
     }
     
@@ -637,11 +669,14 @@ int lochs_cmd_create(int argc, char **argv) {
         jail.volumes[i] = volumes[i];
     }
     
-    /* Copy environment variables */
-    jail.env_count = env_count;
+    /* Environment variables: -e over the image's ENV */
     for (int i = 0; i < env_count; i++) {
-        safe_strcpy(jail.env_keys[i], env_keys[i], sizeof(jail.env_keys[0]));
-        safe_strcpy(jail.env_values[i], env_values[i], sizeof(jail.env_values[0]));
+        if (jail_env_put(&jail, env_keys[i], env_values[i]) < 0) {
+            fprintf(stderr, "Error: too many environment variables (at most %d, "
+                    "the image's ENV included)\n", LOCHS_MAX_ENV);
+            lochs_storage_destroy_container(&jail);
+            return 1;
+        }
     }
     
     /* Store network */
@@ -1176,9 +1211,19 @@ int lochs_cmd_start(int argc, char **argv) {
     snprintf(cgroup_procs, sizeof(cgroup_procs),
              "/sys/fs/cgroup/lochs/%s/cgroup.procs", jail->name);
 
+    /* The jail and its CMD get the container's environment, none of ours */
+    lochs_env_t cenv;
+    if (lochs_jail_env(jail, &cenv) < 0) {
+        fprintf(stderr, "Failed to start container '%s': out of memory\n", name);
+        return 1;
+    }
+    lochs_set_child_env(cenv.v);
+
     int ret = lochs_run_in_cgroup(jargv,
                                   jail->cgroup_applied ? cgroup_procs : NULL, 0);
+    lochs_set_child_env(NULL);   /* host helpers (port forwarders) next */
     if (ret < 0) {
+        lochs_env_free(&cenv);
         fprintf(stderr, "Failed to start container '%s': could not run bsdulator\n", name);
         return 1;
     }
@@ -1241,10 +1286,13 @@ int lochs_cmd_start(int argc, char **argv) {
         cargv[ca++] = jail->cmd;
         cargv[ca] = NULL;
 
+        lochs_set_child_env(cenv.v);
         if (lochs_run_in_cgroup(cargv, jail->cgroup_applied ? cgroup_procs : NULL,
                                 LOCHS_RUN_NOWAIT | LOCHS_RUN_DETACH) < 0)
             fprintf(stderr, "  Warning: failed to launch CMD\n");
+        lochs_set_child_env(NULL);
     }
+    lochs_env_free(&cenv);
 
     /* Start health check monitor if configured */
     if (jail->healthcheck.enabled && jail->healthcheck.cmd[0]) {
@@ -1483,7 +1531,17 @@ int lochs_cmd_exec(int argc, char **argv) {
     mkdir("/var/lib/lochs/logs", 0755);
     snprintf(log_path, sizeof(log_path), "/var/lib/lochs/logs/%s.log", jail->name);
 
+    /* The container's environment, none of the caller's */
+    lochs_env_t cenv;
+    if (lochs_jail_env(jail, &cenv) < 0) {
+        free(eargv);
+        fprintf(stderr, "Error: out of memory\n");
+        return 1;
+    }
+    lochs_set_child_env(cenv.v);
     int ret = lochs_run_tee(eargv, log_path);
+    lochs_set_child_env(NULL);
+    lochs_env_free(&cenv);
     free(eargv);
     if (ret < 0) {
         fprintf(stderr, "Error: could not run bsdulator\n");
