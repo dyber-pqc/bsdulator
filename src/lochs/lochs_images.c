@@ -27,6 +27,8 @@
 /* GitHub release base URL */
 #define DYBER_IMAGES_URL    "https://github.com/dyber-pqc/lochs-images/releases/download"
 #define FREEBSD_MIRROR_URL  "https://download.freebsd.org/releases/amd64/amd64"
+/* Releases past their support window move here */
+#define FREEBSD_ARCHIVE_URL "https://ftp-archive.freebsd.org/pub/FreeBSD-Archive/old-releases/amd64"
 
 /* Known official images with their download URLs */
 typedef struct {
@@ -43,13 +45,25 @@ static lochs_official_image_t official_images[] = {
      */
     {
         "freebsd", "15",
-        FREEBSD_MIRROR_URL "/15.0-RELEASE/base.txz",
-        "FreeBSD 15.0-RELEASE base system",
+        FREEBSD_MIRROR_URL "/15.2-RELEASE/base.txz",
+        "FreeBSD 15.2-RELEASE base system",
+        180
+    },
+    {
+        "freebsd", "15.2",
+        FREEBSD_MIRROR_URL "/15.2-RELEASE/base.txz",
+        "FreeBSD 15.2-RELEASE base system",
+        180
+    },
+    {
+        "freebsd", "15.1",
+        FREEBSD_MIRROR_URL "/15.1-RELEASE/base.txz",
+        "FreeBSD 15.1-RELEASE base system",
         180
     },
     {
         "freebsd", "15.0",
-        FREEBSD_MIRROR_URL "/15.0-RELEASE/base.txz",
+        FREEBSD_ARCHIVE_URL "/15.0-RELEASE/base.txz",
         "FreeBSD 15.0-RELEASE base system",
         180
     },
@@ -71,19 +85,31 @@ static lochs_official_image_t official_images[] = {
         "FreeBSD 15.0 rescue environment",
         15
     },
-    
+
     /*
      * FreeBSD 14.x
      */
     {
         "freebsd", "14",
-        FREEBSD_MIRROR_URL "/14.3-RELEASE/base.txz",
-        "FreeBSD 14.3-RELEASE base system",
+        FREEBSD_MIRROR_URL "/14.5-RELEASE/base.txz",
+        "FreeBSD 14.5-RELEASE base system",
+        180
+    },
+    {
+        "freebsd", "14.5",
+        FREEBSD_MIRROR_URL "/14.5-RELEASE/base.txz",
+        "FreeBSD 14.5-RELEASE base system",
+        180
+    },
+    {
+        "freebsd", "14.4",
+        FREEBSD_MIRROR_URL "/14.4-RELEASE/base.txz",
+        "FreeBSD 14.4-RELEASE base system",
         180
     },
     {
         "freebsd", "14.3",
-        FREEBSD_MIRROR_URL "/14.3-RELEASE/base.txz",
+        FREEBSD_ARCHIVE_URL "/14.3-RELEASE/base.txz",
         "FreeBSD 14.3-RELEASE base system",
         180
     },
@@ -95,21 +121,21 @@ static lochs_official_image_t official_images[] = {
     },
 
     /*
-     * FreeBSD 13.x
+     * FreeBSD 13.x (end of life: only on the archive mirror)
      */
     {
         "freebsd", "13",
-        FREEBSD_MIRROR_URL "/13.5-RELEASE/base.txz",
+        FREEBSD_ARCHIVE_URL "/13.5-RELEASE/base.txz",
         "FreeBSD 13.5-RELEASE base system",
         170
     },
     {
         "freebsd", "13.5",
-        FREEBSD_MIRROR_URL "/13.5-RELEASE/base.txz",
+        FREEBSD_ARCHIVE_URL "/13.5-RELEASE/base.txz",
         "FreeBSD 13.5-RELEASE base system",
         170
     },
-    
+
     /*
      * Rescue image (version-independent)
      */

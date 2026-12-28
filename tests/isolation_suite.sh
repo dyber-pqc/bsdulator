@@ -6,7 +6,7 @@
 # read from /proc; nothing here tries to break out.
 #
 # Run as root on a lochs host with the freebsd:15 image (it has FreeBSD's
-# cc). Exits non-zero if any check fails.
+# cc; ISOLATION_IMAGE picks another). Exits non-zero if any check fails.
 #
 #   sudo tests/isolation_suite.sh
 #
@@ -27,6 +27,7 @@
 
 set -u
 NAME=${ISOLATION_CONTAINER:-isocheck}
+IMAGE=${ISOLATION_IMAGE:-freebsd:15}
 HERE=$(cd "$(dirname "$0")" && pwd)
 SRC="$HERE/freebsd/isolation_check.c"
 DOCKER_CAPS=$((0xa80425fb))      # Docker's default capability set
@@ -60,7 +61,7 @@ trap cleanup EXIT
 
 echo "== setting up container $NAME"
 lochs rm -f "$NAME" >/dev/null 2>&1
-lochs create "$NAME" -i freebsd:15 -e ISOLATION=1 >/dev/null || { echo "cannot create $NAME"; exit 2; }
+lochs create "$NAME" -i "$IMAGE" -e ISOLATION=1 >/dev/null || { echo "cannot create $NAME"; exit 2; }
 lochs start "$NAME" >/dev/null 2>&1 || { echo "cannot start $NAME"; exit 2; }
 lochs cp "$SRC" "$NAME:/root/isolation_check.c" >/dev/null || exit 2
 lochs exec "$NAME" /usr/bin/cc -O1 -o /root/isolation_check /root/isolation_check.c >/tmp/isolation-cc.log 2>&1 \

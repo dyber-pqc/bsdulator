@@ -11,7 +11,7 @@ permissions:
   contents: read
 
 env:
-  FREEBSD_VERSION: "15.0-RELEASE"
+  FREEBSD_VERSION: "15.2-RELEASE"
 
 jobs:
   build:

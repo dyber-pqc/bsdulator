@@ -10,7 +10,7 @@ Run FreeBSD jails on Linux with Docker-like simplicity.
 
 [![License](https://img.shields.io/badge/license-Source%20Available-blue?style=flat-square)](LICENSE)
 [![Platform](https://img.shields.io/badge/platform-Linux%20%7C%20WSL2-38bdf8?style=flat-square)]()
-[![FreeBSD](https://img.shields.io/badge/FreeBSD-15.0-AB2B28?style=flat-square&logo=freebsd&logoColor=white)]()
+[![FreeBSD](https://img.shields.io/badge/FreeBSD-15.2-AB2B28?style=flat-square&logo=freebsd&logoColor=white)]()
 [![Website](https://img.shields.io/badge/lochs.dev-visit-red?style=flat-square)](https://lochs.dev)
 [![Discord](https://img.shields.io/badge/Discord-join-5865F2?style=flat-square&logo=discord&logoColor=white)](https://discord.gg/km3VGfUW)
 
@@ -24,7 +24,7 @@ Run FreeBSD jails on Linux with Docker-like simplicity.
 curl -fsSL https://lochs.dev/install.sh | sudo bash
 ```
 
-This installs Lochs, the bsdulator engine, and fetches the FreeBSD 15.0-RELEASE base system.
+This installs Lochs, the bsdulator engine, and fetches the FreeBSD 15.2-RELEASE base system.
 
 ## Quick Start
 
