@@ -766,6 +766,58 @@ static const sysctl_name_entry_t sysctl_names[] = {
     { NULL, {0}, 0 }
 };
 
+/*
+ * vfs.conflist: the filesystem types the "kernel" knows, as an array of
+ * FreeBSD's struct xvfsconf. getvfsbyname(3) reads it, and libarchive
+ * (tar) calls that for the type statfs reports, so every type our statfs
+ * emulation can name must be listed.
+ */
+struct fbsd_xvfsconf {
+    uint64_t vfc_vfsops;        /* kernel pointer; 0 from userland */
+    char     vfc_name[16];      /* MFSNAMELEN */
+    int32_t  vfc_typenum;
+    int32_t  vfc_refcount;
+    int32_t  vfc_flags;
+    int32_t  pad;
+    uint64_t vfc_next;
+};
+_Static_assert(sizeof(struct fbsd_xvfsconf) == 48, "xvfsconf is 48 bytes on amd64");
+
+#define FBSD_VFCF_SYNTHETIC 0x00080000
+#define FBSD_VFCF_LOOPBACK  0x00100000
+#define FBSD_VFCF_JAIL      0x00400000
+
+static long vfs_conflist(pid_t pid, uint64_t oldp_addr, uint64_t oldlenp_addr) {
+    static const struct { const char *name; int typenum; int flags; } fs[] = {
+        { "ufs",     53,  0 },
+        { "zfs",     222, FBSD_VFCF_JAIL },
+        { "devfs",   113, FBSD_VFCF_SYNTHETIC | FBSD_VFCF_JAIL },
+        { "tmpfs",   135, FBSD_VFCF_JAIL },
+        { "nullfs",  41,  FBSD_VFCF_LOOPBACK | FBSD_VFCF_JAIL },
+        { "procfs",  2,   FBSD_VFCF_SYNTHETIC | FBSD_VFCF_JAIL },
+        { "fdescfs", 89,  FBSD_VFCF_SYNTHETIC | FBSD_VFCF_JAIL },
+    };
+    enum { N = sizeof(fs) / sizeof(fs[0]) };
+    struct fbsd_xvfsconf list[N];
+    memset(list, 0, sizeof(list));
+    for (int i = 0; i < N; i++) {
+        snprintf(list[i].vfc_name, sizeof(list[i].vfc_name), "%s", fs[i].name);
+        list[i].vfc_typenum = fs[i].typenum;
+        list[i].vfc_refcount = 1;
+        list[i].vfc_flags = fs[i].flags;
+    }
+    size_t len = sizeof(list), have = 0;
+    if (oldlenp_addr && read_process_mem(pid, &have, (void *)oldlenp_addr, sizeof(have)) < 0)
+        return -EFAULT;
+    if (oldp_addr) {
+        if (have < len) return -ENOMEM;
+        if (write_process_mem(pid, list, (void *)oldp_addr, len) < 0) return -EFAULT;
+    }
+    if (oldlenp_addr && write_process_mem(pid, &len, (void *)oldlenp_addr, sizeof(len)) < 0)
+        return -EFAULT;
+    return 0;
+}
+
 long freebsd_handle_sysctlbyname(pid_t pid, uint64_t args[6]) {
     /*
      * FreeBSD sysctlbyname(3) via syscall 570:
@@ -790,7 +842,10 @@ long freebsd_handle_sysctlbyname(pid_t pid, uint64_t args[6]) {
     name[name_len] = '\0';
     
     BSD_TRACE("sysctlbyname: \"%s\"", name);
-    
+
+    if (strcmp(name, "vfs.conflist") == 0)
+        return vfs_conflist(pid, oldp_addr, oldlenp_addr);
+
     /* Look up the name */
     for (const sysctl_name_entry_t *e = sysctl_names; e->name; e++) {
         if (strcmp(name, e->name) == 0) {

@@ -3501,7 +3501,8 @@ int interceptor_run(interceptor_state_t *state) {
                             off += 80;
                             
                             /* f_fstypename (16 bytes) */
-                            strncpy((char *)(fbsd_statfs + off), "unknown", 16);
+                            /* a type vfs.conflist lists, for getvfsbyname */
+                            strncpy((char *)(fbsd_statfs + off), "ufs", 16);
                             off += 16;
                             
                             /* f_mntfromname (1024 bytes) */
