@@ -1485,7 +1485,10 @@ int interceptor_skip_syscall(pid_t pid, int64_t retval) {
      * Linux convention uses negative errno in rax.
      * We need to translate for FreeBSD binaries.
      */
-    if (retval < 0 && retval > -4096) {
+    if (retval == SYSCALL_RET_MINUS_ONE) {
+        regs.rax = (uint64_t)-1;         /* Success with the value -1 */
+        regs.eflags &= ~0x1;
+    } else if (retval < 0 && retval > -4096) {
         /* This is an error - set CF and use positive errno */
         regs.rax = (uint64_t)abi_translate_errno(-retval);  /* Positive errno */
         regs.eflags |= 0x1;              /* Set carry flag (CF) */

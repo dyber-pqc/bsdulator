@@ -18,8 +18,13 @@ typedef enum {
     SYSCALL_SKIP             /* Skip this syscall entirely */
 } syscall_result_t;
 
-/* Syscall handler function type */
+/* Syscall handler function type. A handler returns the result, or a
+ * negative Linux errno (-4095..-1) for an error. */
 typedef long (*syscall_handler_t)(pid_t pid, uint64_t args[6]);
+
+/* A handler returns this for a successful result of -1, which as a plain
+ * return would read as -EPERM: pathconf's "no limit", for one */
+#define SYSCALL_RET_MINUS_ONE (-4096L)
 
 /* Syscall mapping entry */
 typedef struct {
