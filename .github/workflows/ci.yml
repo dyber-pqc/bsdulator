@@ -178,7 +178,6 @@ jobs:
     name: Integration Tests
     runs-on: ubuntu-latest
     needs: [build, test]
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
 
     steps:
       - name: Checkout code
@@ -201,17 +200,5 @@ jobs:
       - name: Setup FreeBSD root
         run: ./scripts/setup_freebsd_root.sh
 
-      - name: Test Lochs CLI
-        run: |
-          ./lochs --help
-          ./lochs version
-          ./lochs images ls || true
-
-      - name: Test jail creation (requires sudo)
-        run: |
-          sudo ./bsdulator ./freebsd-root/libexec/ld-elf.so.1 \
-            ./freebsd-root/usr/sbin/jail -c name=ci_test path=./freebsd-root persist || true
-          sudo ./bsdulator ./freebsd-root/libexec/ld-elf.so.1 \
-            ./freebsd-root/usr/sbin/jls || true
-          sudo ./bsdulator ./freebsd-root/libexec/ld-elf.so.1 \
-            ./freebsd-root/usr/sbin/jail -r 1 || true
+      - name: Run integration tests
+        run: sudo bash tests/integration_tests.sh
