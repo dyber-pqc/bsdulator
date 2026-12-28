@@ -1124,7 +1124,14 @@ static void api_container_exec(int fd, const char *name, http_request_t *req) {
     argv[ac++] = "-c";
     argv[ac++] = user_cmd;
     argv[ac] = NULL;
+
+    /* The container's environment, none of the dashboard's */
+    lochs_env_t cenv;
+    if (lochs_jail_env(jail, &cenv) < 0) { send_error(fd, 500, "out of memory"); return; }
+    lochs_set_child_env(cenv.v);
     run_and_reply(fd, argv, 8192);
+    lochs_set_child_env(NULL);
+    lochs_env_free(&cenv);
 }
 
 /* POST /api/images/pull — Pull an image */

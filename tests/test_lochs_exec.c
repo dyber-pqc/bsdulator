@@ -144,12 +144,74 @@ static void test_quote(void) {
     free(buf);
 }
 
+static int env_has(char *const *v, const char *entry) {
+    for (; v && *v; v++)
+        if (strcmp(*v, entry) == 0) return 1;
+    return 0;
+}
+
+static int env_has_key(char *const *v, const char *key) {
+    size_t k = strlen(key);
+    for (; v && *v; v++)
+        if (strncmp(*v, key, k) == 0 && (*v)[k] == '=') return 1;
+    return 0;
+}
+
+static void test_env(void) {
+    printf("lochs_env (container environments)\n");
+    setenv("LOCHS_TEST_HOST_SECRET", "canary-value", 1);
+    setenv("TERM", "xterm-test", 1);
+    setenv("HOME", "/home/someone", 1);
+    setenv("BSDULATOR_DEBUG", "2", 1);
+
+    lochs_env_t e;
+    CHECK(lochs_env_init(&e, "web") == 0, "init succeeds");
+    CHECK(env_has(e.v, "PATH=" LOCHS_CONTAINER_PATH), "PATH is FreeBSD's");
+    CHECK(env_has(e.v, "HOME=/root"), "HOME is /root, not the caller's");
+    CHECK(env_has(e.v, "HOSTNAME=web"), "HOSTNAME is the container's name");
+    CHECK(env_has(e.v, "TERM=xterm-test"), "TERM is passed on");
+    CHECK(env_has(e.v, "BSDULATOR_DEBUG=2"), "bsdulator's debug level is passed on");
+    CHECK(!env_has_key(e.v, "LOCHS_TEST_HOST_SECRET"), "other caller variables are not");
+    CHECK(e.v[e.n] == NULL, "NULL-terminated");
+
+    CHECK(lochs_env_set(&e, "APP_MODE", "prod") == 0, "set a variable");
+    CHECK(lochs_env_set(&e, "PATH", "/opt/bin:/bin") == 0, "override PATH");
+    CHECK(env_has(e.v, "APP_MODE=prod"), "variable is there");
+    CHECK(env_has(e.v, "PATH=/opt/bin:/bin") && !env_has(e.v, "PATH=" LOCHS_CONTAINER_PATH),
+          "override replaces, not duplicates");
+    CHECK(lochs_env_set(&e, "BAD=KEY", "x") < 0 && lochs_env_set(&e, "", "x") < 0,
+          "rejects keys with '=' or empty");
+
+    /* A child started with it sees exactly that environment */
+    lochs_set_child_env(e.v);
+    const char *argv[] = { "env", NULL };
+    char out[4096];
+    int r = lochs_capture(argv, out, sizeof(out));
+    lochs_set_child_env(NULL);
+    CHECK(r == 0, "env runs (PATH lookup uses lochs' own PATH)");
+    CHECK(strstr(out, "APP_MODE=prod\n") != NULL, "child sees the container variable");
+    CHECK(strstr(out, "LOCHS_TEST_HOST_SECRET") == NULL, "child does not see the host canary");
+    CHECK(strstr(out, "HOME=/home/someone") == NULL, "child does not see the caller's HOME");
+
+    /* After reset, children get lochs' own environment again */
+    const char *pargv[] = { "printenv", "LOCHS_TEST_HOST_SECRET", NULL };
+    r = lochs_capture(pargv, out, sizeof(out));
+    CHECK(r == 0 && strcmp(out, "canary-value\n") == 0,
+          "reset restores lochs' own environment for host helpers");
+
+    lochs_env_free(&e);
+    CHECK(e.v == NULL && e.n == 0, "free empties it");
+    unsetenv("LOCHS_TEST_HOST_SECRET");
+    unsetenv("BSDULATOR_DEBUG");
+}
+
 int main(void) {
     test_names();
     test_run();
     test_timeout();
     test_tee();
     test_quote();
+    test_env();
     unlink(CANARY);
     printf("\n%s (%d failure%s)\n", failures ? "FAILED" : "PASSED",
            failures, failures == 1 ? "" : "s");

@@ -530,7 +530,8 @@ static int box_up(build_box_t *b, const char *image_id, const char *build_dir, i
  * Like Docker's shell form, the command is handed to the image's own
  * /bin/sh as a single "-c" argument. The host never parses it.
  */
-static int run_in_jail(const build_box_t *b, const char *command) {
+static int run_in_jail(const build_box_t *b, const lochfile_context_t *ctx,
+                       const char *command) {
     char ld_path[700], sh_path[700], ns_arg[16];
     snprintf(ld_path, sizeof(ld_path), "%s/libexec/ld-elf.so.1", b->root);
     snprintf(sh_path, sizeof(sh_path), "%s/bin/sh", b->root);
@@ -553,7 +554,22 @@ static int run_in_jail(const build_box_t *b, const char *command) {
     argv[n++] = "-c";
     argv[n++] = command;
     argv[n] = NULL;
-    return lochs_run(argv, 0);
+
+    /* The step gets the Lochfile's ENV and lochs' defaults, none of the
+     * caller's environment */
+    lochs_env_t env;
+    if (lochs_env_init(&env, b->name) < 0) return -1;
+    for (int i = 0; i < ctx->env_count; i++) {
+        if (lochs_env_set(&env, ctx->env[i].key, ctx->env[i].value) < 0) {
+            lochs_env_free(&env);
+            return -1;
+        }
+    }
+    lochs_set_child_env(env.v);
+    int ret = lochs_run(argv, 0);
+    lochs_set_child_env(NULL);
+    lochs_env_free(&env);
+    return ret;
 }
 
 /*
@@ -761,7 +777,7 @@ int lochs_build_from_lochfile(const char *lochfile_path, const char *context_dir
         printf("  RUN %s\n", ctx.run_commands[i]);
         
         /* Run command using BSDulator */
-        ret = run_in_jail(&box, ctx.run_commands[i]);
+        ret = run_in_jail(&box, &ctx, ctx.run_commands[i]);
         if (ret == 0) {
             printf("  ✓ Success\n");
         } else {
